@@ -383,15 +383,35 @@ void Shell::settings(Canvas& c,Surface& s,Rect r) {
     row(box(z.l,z.t,col,z.h()),Command::Theme,58,tr(L"テーマ",L"Theme"),theme);
     row(box(z.l+col+12,z.t,col,z.h()),Command::Language,58,tr(L"言語",L"Language"),config_.en?L"English":L"日本語");
     c.line({z.l,z.t+151},{z.r,z.t+151},t.line);
-    c.icon(Icon::Network,box(z.l,z.t+176,24,24),t.accent);
-    c.text(tr(L"ログイン不要の接続",L"No account required"),
-           box(z.l+34,z.t+172,z.w()-36,32),17,t.fg,true);
-    c.text(tr(L"同じLAN内でもインターネットが必要です。",L"Internet access is required, even on a LAN."),
-           box(z.l,z.t+214,z.w(),26),13.5f,t.light);
-    c.text(tr(L"コードで相手を探し、PC同士で直接通信します。",L"Codes pair the PCs for a direct connection."),
-           box(z.l,z.t+242,z.w(),26),13.5f,t.light);
-    c.text(tr(L"毎回、共有する人が権限を選んで承認します。",L"The host approves permissions each time."),
-           box(z.l,z.t+270,z.w(),26),13.f,t.light);
+    c.text(tr(L"アプリの更新",L"App updates"),box(z.l,z.t+163,z.w(),27),17,t.fg,true);
+    const auto current=str(tr(L"現在のバージョン: ",L"Current version: "))+update::current_label;
+    c.text(current,box(z.l,z.t+192,z.w(),20),13,t.light);
+    const auto state=update_result_.status;
+    using U=update::Status;
+    std::wstring summary;
+    if(update_job_.valid())summary=str(update_fetch_?tr(L"ダウンロードと署名を確認中…",L"Downloading and verifying…"):
+                                                     tr(L"GitHubで最新版を確認中…",L"Checking GitHub…"));
+    else if(state==U::Available)summary=str(tr(L"新しいバージョン: ",L"Update available: "))+update_result_.release.label;
+    else if(state==U::Current)summary=str(tr(L"最新版です",L"You're up to date"));
+    else if(state==U::NoManifest)summary=str(tr(L"署名済みの更新はまだありません",L"No signed update published yet"));
+    else if(state==U::Failed)summary=str(tr(L"更新を確認できませんでした",L"Couldn't verify the update"));
+    else if(state==U::Downloaded)summary=str(update_result_.portable?
+        tr(L"ZIPを展開して最新版を起動してください",L"Extract the ZIP and open the new app"):
+        tr(L"確認済み。インストーラーを起動できます",L"Verified. Ready to open the installer"));
+    else summary=str(tr(L"GitHub Releasesから取得します",L"Updates come from GitHub Releases"));
+    c.text(summary,box(z.l,z.t+215,z.w(),23),13,t.light);
+    const auto y=z.t+244;
+    const bool ready=update_idle() && !update_job_.valid();
+    if(state==U::Available && !update_job_.valid()){
+        action(c,s,Command::UpdateSetup,box(z.l,y,col,35),tr(L"更新を取得",L"Get update"),Icon::None,Variant::Primary,ready);
+        action(c,s,Command::UpdateZip,box(z.l+col+12,y,col,35),tr(L"ZIP版を取得",L"Get ZIP"),Icon::None,Variant::Outline,ready);
+    }else if(state==U::Downloaded && !update_job_.valid()){
+        action(c,s,update_result_.portable?Command::UpdateZip:Command::UpdateSetup,box(z.l,y,z.w(),35),
+            update_result_.portable?tr(L"保存先を開く",L"Open download folder"):
+            tr(L"インストーラーを起動",L"Open installer"),Icon::None,Variant::Primary,ready);
+    }else{
+        action(c,s,Command::UpdateCheck,box(z.l,y,z.w(),35),tr(L"更新を確認",L"Check for updates"),Icon::None,Variant::Outline,ready);
+    }
     action(c,s,Command::Help,box(z.l,z.b-44,z.w(),42),tr(L"接続方法",L"Setup guide"),Icon::Info,Variant::Outline);
 }
 void Shell::devices(Canvas& c,Surface& s,Rect r) {

@@ -1,6 +1,8 @@
 #pragma once
 #include "overlay/layer.h"
 #include "app/display_lease.h"
+#include "app/update.h"
+#include <future>
 #include "ui/menu.h"
 #include <array>
 #include <chrono>
@@ -17,7 +19,7 @@ enum class Command {
     Help, History, Device0, Device1, Device2, Device3, Device4,
     Approve, Deny, PermitInk, PermitMouse, PermitKeys, PermitClip, PermitAudio, MuteAudio, Apply, Revoke,
     View, Tool, Draw, Style, Undo, Redo, Clear, Control, Clip, Stats, Full, Collapse,
-    Confirm, Cancel, Type, Dismiss, AcceptClip, CaptureVisibility
+    Confirm, Cancel, Type, Dismiss, AcceptClip, CaptureVisibility, UpdateCheck, UpdateSetup, UpdateZip
 };
 enum class Page { Home, Settings, Help, History };
 enum class Mode { View, Draw, Control };
@@ -140,6 +142,15 @@ class Shell {
     void update_edits();
     void edit_rect(HWND,Rect,bool show);
     void tick();
+    void poll_update();
+    void start_update(bool download, bool portable=false);
+    bool update_idle() const noexcept {
+        return !destroying_ && !stopping_ && !draining_ &&
+            dialog_==Dialog::None && (snap_.state==State::Idle || snap_.state==State::Error);
+    }
+    std::future<update::Result> update_job_;
+    update::Result update_result_{update::Status::None};
+    bool update_fetch_{}, update_auto_{};
     void transition(const Snapshot& old);
     bool hide_from_capture(bool verify=false);
     void toggle_capture_visibility();

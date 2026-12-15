@@ -699,6 +699,25 @@ void Shell::command(Command cmd,Surface& s) {
             ShowWindow(main_.hwnd,SW_RESTORE);SetForegroundWindow(main_.hwnd);
         }else if(idle) next_page(Page::Settings);
         break;
+    case Command::UpdateCheck:
+        if(page_==Page::Settings){update_auto_=false;start_update(false);}
+        break;
+    case Command::UpdateSetup:case Command::UpdateZip:
+        if(page_!=Page::Settings || !update_idle() || update_job_.valid() || !config_.persistent)break;
+        if(update_result_.status==update::Status::Available)start_update(true,cmd==Command::UpdateZip);
+        else if(update_result_.status==update::Status::Downloaded){
+            if(cmd==Command::UpdateZip && update_result_.portable){
+                if(!update::show_zip(main_.hwnd,update_result_)){
+                    update_result_.status=update::Status::Failed;main_.invalidate();
+                }
+            }else if(cmd==Command::UpdateSetup && !update_result_.portable){
+                if(update::run_installer(main_.hwnd,update_result_))PostMessageW(main_.hwnd,WM_CLOSE,0,0);
+                else {
+                    update_result_.status=update::Status::Failed;main_.invalidate();
+                }
+            }
+        }
+        break;
     case Command::Help:case Command::History:
         if(idle)next_page(cmd==Command::Help?Page::Help:Page::History);
         break;

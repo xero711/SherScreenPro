@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SherScreenPro VERSION 1.0.5 LANGUAGES CXX)
+project(SherScreenPro VERSION 1.0.6 LANGUAGES CXX)
 if (NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use MSVC x64 on Windows")
 endif()
@@ -92,7 +92,7 @@ set_tests_properties(broker_lan_contract PROPERTIES TIMEOUT 15)
 add_library(engine STATIC src/app/engine.cpp src/app/pipeline.cpp src/app/session.cpp src/input/guard.cpp src/diagnostics/gpu.cpp)
 target_link_libraries(engine PUBLIC sher_audio transport media protocol user32 advapi32 dwmapi psapi pdh winmm)
 
-add_library(shell STATIC src/ui/paint.cpp src/ui/menu.cpp src/ui/shell.cpp src/ui/input.cpp src/ui/actions.cpp src/ui/views.cpp src/overlay/layer.cpp src/annotation/model.cpp)
+add_library(shell STATIC src/app/update.cpp src/ui/paint.cpp src/ui/menu.cpp src/ui/shell.cpp src/ui/input.cpp src/ui/actions.cpp src/ui/views.cpp src/overlay/layer.cpp src/annotation/model.cpp)
 target_link_libraries(shell PUBLIC comctl32 comdlg32 dwmapi d2d1 dwrite user32 gdi32 shell32 ole32 imm32 wtsapi32 windowscodecs uxtheme shcore advapi32)
 
 add_executable(SherScreenPro WIN32 src/app/main.cpp src/app/acceptance.cpp src/ui/app.rc src/app/resource.rc src/app/SherScreenPro.manifest)
@@ -102,6 +102,10 @@ target_link_options(SherScreenPro PRIVATE /DELAYLOAD:datachannel.dll /DELAYLOAD:
 copy_rtc(SherScreenPro)
 add_test(NAME product_session COMMAND SherScreenPro --self-test)
 set_tests_properties(product_session PROPERTIES TIMEOUT 90)
+
+add_executable(signed_update_test tests/security_review/signed_update.cpp src/app/update.cpp)
+target_link_libraries(signed_update_test PRIVATE shell32 ole32 bcrypt winhttp)
+add_test(NAME signed_update COMMAND signed_update_test)
 
 add_executable(native_ui_test tests/ui/native_tests.cpp)
 target_link_libraries(native_ui_test PRIVATE shell)

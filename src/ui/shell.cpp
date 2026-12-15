@@ -1,4 +1,5 @@
 #include "ui/shell.h"
+#include <thread>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <imm.h>
@@ -203,6 +204,7 @@ bool Shell::init(int show) {
     snap_=engine_.snapshot();
     tick();
     ShowWindow(main_.hwnd,show); UpdateWindow(main_.hwnd);
+    if(config_.persistent) {update_auto_=true;start_update(false);}
     return true;
 }
 int Shell::run(int show) {
@@ -609,6 +611,36 @@ void Shell::transition(const Snapshot& old) {
     if(host())minimize_for_control(old);
     update_edits();repaint();
 }
+void Shell::start_update(bool fetch,bool portable) {
+    if(!update_idle() || update_job_.valid() || !config_.persistent)return;
+    if(fetch && update_result_.status!=update::Status::Available)return;
+    try {
+        auto release=update_result_.release;
+        std::promise<update::Result> result;
+        auto future=result.get_future();
+        std::thread([r=std::move(release),p=std::move(result),fetch,portable]() mutable {
+            try {p.set_value(fetch?update::download(std::move(r),portable):update::check());}
+            catch(...) {try{p.set_value(update::Result{});}catch(...) {}}
+        }).detach(); // Work owns its state and never touches a window or Shell.
+        update_job_=std::move(future);
+        update_fetch_=fetch;
+    } catch(...) {
+        update_result_.status=update::Status::Failed;
+    }
+    main_.invalidate();
+}
+void Shell::poll_update() {
+    if(!update_job_.valid() || update_job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    try{update_result_=update_job_.get();}
+    catch(...){update_result_.status=update::Status::Failed;}
+    update_fetch_=false;
+    if(update_auto_ && update_result_.status==update::Status::Available && update_idle()){
+        notify(tr(L"新しいバージョンがあります。設定から更新できます。",
+                  L"A new version is available in Settings."));
+    }
+    update_auto_=false;
+    main_.invalidate();
+}
 void Shell::tick() {
     if(in_tick_ || destroying_ || stopping_ || capture_blocked_ || capture_changing_)return;
     in_tick_=true;
@@ -620,6 +652,7 @@ void Shell::tick() {
         (pending() && (old.peer!=snap_.peer || old.host!=snap_.host));
     if(!live() && !pending())draining_=false;
     if(changed)transition(old);
+    poll_update();
     if(capture_blocked_) {in_tick_=false;return;}
     if(old.supports_120!=snap_.supports_120 && (pending() || host())) {
         // A peer can announce its capability while the approval menu is open.

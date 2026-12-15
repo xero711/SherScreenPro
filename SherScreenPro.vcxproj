@@ -133,6 +133,9 @@
     <ClInclude Include="src\signaling\wan_code.h" />
     <ClInclude Include="src\signaling\wan_sdp.h" />
     <ClCompile Include="src\signaling\wan.cpp" />
+    <ClCompile Include="src\app\update.cpp" />
+    <ClInclude Include="src\app\update.h" />
+    <ClInclude Include="src\app\update_key.h" />
     <ClCompile Include="src\ui\actions.cpp" />
     <Image Include="src\ui\app.ico" />
     <ResourceCompile Include="src\ui\app.rc" />

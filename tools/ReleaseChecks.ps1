@@ -8,6 +8,7 @@ function Get-OfflineCases {
         broker_lan_contract='broker_lan_test'
         annotation='annotation_test'
         input_policy='input_policy_test'
+        signed_update='signed_update_test'
         peer_batch='peer_batch_test'
         bounded_protocol='wire_test'
         invite_contract='invite_contract_test'

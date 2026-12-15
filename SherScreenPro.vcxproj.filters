@@ -94,6 +94,7 @@
     <ClInclude Include="src\signaling\wan_code.h"><Filter>signaling</Filter></ClInclude>
     <ClInclude Include="src\signaling\wan_sdp.h"><Filter>signaling</Filter></ClInclude>
     <ClCompile Include="src\signaling\wan.cpp"><Filter>signaling</Filter></ClCompile>
+    <ClCompile Include="src\app\update.cpp"><Filter>app</Filter></ClCompile>
     <ClCompile Include="src\ui\actions.cpp"><Filter>ui</Filter></ClCompile>
     <Image Include="src\ui\app.ico"><Filter>ui</Filter></Image>
     <ResourceCompile Include="src\ui\app.rc"><Filter>ui</Filter></ResourceCompile>
@@ -103,6 +104,8 @@
     <ClCompile Include="src\ui\paint.cpp"><Filter>ui</Filter></ClCompile>
     <ClInclude Include="src\ui\paint.h"><Filter>ui</Filter></ClInclude>
     <ClCompile Include="src\ui\shell.cpp"><Filter>ui</Filter></ClCompile>
+    <ClInclude Include="src\app\update.h"><Filter>app</Filter></ClInclude>
+    <ClInclude Include="src\app\update_key.h"><Filter>app</Filter></ClInclude>
     <ClInclude Include="src\ui\shell.h"><Filter>ui</Filter></ClInclude>
     <ClInclude Include="src\ui\ui.h"><Filter>ui</Filter></ClInclude>
     <ClInclude Include="src\ui\viewer_input.h"><Filter>ui</Filter></ClInclude>

@@ -956,6 +956,40 @@ struct NativeUiTests {
         std::printf("PASS: %u capture checks (private HWND affinity only, no screen capture).\n",unsigned(checks));
         return 0;
     }
+    static void updates(Shell& app,bool save) {
+        using U=update::Status;
+        auto& m=app.main_;
+        const auto was_en=app.config_.en;
+        const auto old_theme=app.theme_;
+        app.page_=Page::Settings;
+        app.snap_.state=State::Idle;
+        for(bool english:{false,true}) {
+            app.config_.en=english;app.theme_=Theme::make(english);
+            app.update_result_.status=U::None;
+            layout(app,m,830,570,english?L"en-update-check":L"ja-update-check",save);
+            CHECK(m.find(Command::UpdateCheck) && m.find(Command::UpdateCheck)->enabled);
+            app.command(Command::UpdateCheck,m);
+            CHECK(!app.update_job_.valid()); // Native test cannot reach GitHub.
+            app.update_result_.status=U::Available;app.update_result_.release.label=L"1.0.7";
+            layout(app,m,830,570,english?L"en-update-ready":L"ja-update-ready",save);
+            const auto* setup=m.find(Command::UpdateSetup);const auto* zip=m.find(Command::UpdateZip);
+            CHECK(setup && zip && setup->enabled && zip->enabled && setup->rect.r<zip->rect.l);
+            CHECK(setup->rect.b<m.find(Command::Help)->rect.t);
+            std::promise<update::Result> simulated;
+            app.update_job_=simulated.get_future();
+            app.update_fetch_=true;
+            layout(app,m,830,570,L"updating",false);
+            CHECK(!m.find(Command::UpdateSetup) && m.find(Command::UpdateCheck) && !m.find(Command::UpdateCheck)->enabled);
+            update::Result result{};
+            result.status=U::Downloaded; result.portable=true;
+            simulated.set_value(result);app.poll_update();
+            layout(app,m,830,570,L"downloaded",false);
+            CHECK(!app.update_job_.valid() && m.find(Command::UpdateZip) && !m.find(Command::UpdateSetup));
+            app.snap_.state=State::Viewing;CHECK(!app.update_idle());app.snap_.state=State::Idle;
+        }
+        app.update_result_={};app.update_result_.status=U::None;
+        app.page_=Page::Home;app.config_.en=was_en;app.theme_=old_theme;
+    }
     static void sharing_bar_shape(HWND bar) {
         for(int dpi:{96,144,192}) {
             const int width=MulDiv(294,dpi,96), height=MulDiv(56,dpi,96);
@@ -991,6 +1025,7 @@ struct NativeUiTests {
         app.config_.quality=Quality{};
         auto& m=app.main_;auto& h=app.hud_;
         sharing_bar_shape(h.hwnd);
+        updates(app,save);
         high_rate(app,save);
         layout(app,m,954,640,L"ja-home",save);
         // Custom Direct2D dropdowns: Monitor, Quality, Settings Theme/Size.
