@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SherScreenPro VERSION 1.0.0 LANGUAGES CXX)
+project(SherScreenPro VERSION 1.0.1 LANGUAGES CXX)
 if (NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use MSVC x64 on Windows")
 endif()
@@ -55,7 +55,7 @@ add_test(NAME webrtc_direct_loopback COMMAND peer_test)
 add_executable(peer_batch_test tests/peer_batch_test.cpp)
 add_test(NAME peer_batch COMMAND peer_batch_test)
 
-set(SHER_BROKER_ORIGIN "" CACHE STRING "Pinned v5 signaling HTTPS origin")
+set(SHER_BROKER_ORIGIN "https://sherscreenpro-rendezvous.g026g1048.workers.dev" CACHE STRING "Pinned v5 signaling HTTPS origin")
 set(SHER_BROKER_UNTIL "0" CACHE STRING "Broker expiry unix timestamp (0 = permanent)")
 target_sources(transport PRIVATE src/signaling/rendezvous.cpp src/signaling/wan.cpp src/signaling/pairing.cpp src/signaling/quick_pair.cpp
   src/signaling/wan_code.cpp src/signaling/quick_http.cpp src/signaling/broker.cpp src/security/jwe.cpp)

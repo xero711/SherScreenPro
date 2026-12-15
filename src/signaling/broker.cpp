@@ -256,12 +256,13 @@ std::string Room::wait(std::stop_token stop){
     std::string body;
     unsigned transient_errors{};
     PollRetry retry;
+    const auto cadenceSeed=micros()^GetCurrentProcessId();
     unsigned interval=PollRetry::first_ms;
     while(remaining_ms()>0&&!stop.stop_requested()){
         const auto wake=std::min(expires_,millis()+std::min(remaining_ms(),interval));
         while(!stop.stop_requested()&&millis()<wake&&allowance())std::this_thread::sleep_for(20ms);
         if(!remaining_ms()||stop.stop_requested())break;
-        interval=PollRetry::normal_ms;
+        interval=PollRetry::normal(remaining_ms(),cadenceSeed);
         try{
             request(Action::Poll,{},host_,body,{stop,std::min(expires_,millis()+8000)});
             transient_errors=0;

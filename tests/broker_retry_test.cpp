@@ -24,6 +24,17 @@ void policy() {
     VERIFY(sher::net::broker::fixture());
     VERIFY(sher::net::broker::origin().empty());
     for(unsigned seed=0;seed<=201;++seed) {
+        VERIFY(PollRetry::normal(0,seed)==0 && PollRetry::normal(30,seed)==30);
+        VERIFY(PollRetry::normal(105001,seed)==800+seed%151);
+        VERIFY(PollRetry::normal(105000,seed)==1500+seed%151);
+        VERIFY(PollRetry::normal(80001,seed)==1500+seed%151);
+        VERIFY(PollRetry::normal(80000,seed)==2500+seed%151);
+        unsigned spent=PollRetry::first_ms,polls=0;
+        while(spent<PollRetry::maximum_ms) {
+            ++polls;
+            spent+=PollRetry::normal(PollRetry::maximum_ms-spent,seed);
+        }
+        VERIFY(polls>=60 && polls<=75);
         PollRetry retry;
         VERIFY(retry.throttle(0,0,seed)==0);
         for(unsigned i=0;i<PollRetry::retry_limit;++i) {

@@ -355,7 +355,7 @@ Connection host_unified(std::stop_token stop,const UnifiedReady& ready,const Mat
         return host_custom_wan_code(origin,stop,ready,match,progress);
     }
 
-    // Optional build-configured v5 four-digit broker. The public build has no default origin.
+    // v5 only exchanges temporary connection metadata. Direct four-digit sessions never send media through this service.
     if (broker::status() == broker::Status::Active) {
         return host_broker_v5(stop,ready,match,progress);
     }
