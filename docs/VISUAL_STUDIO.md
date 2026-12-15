@@ -16,7 +16,7 @@ SDK の復元には Git、`tar.exe`（zstd 対応）、インターネット接�
 **新しくクローン／展開した場合**、GitHub のソースに通信 SDK の実行ファイル、ライブラリ、ヘッダーは含まれません。
 書き込み可能な短めのパスを選び、VS 2022 の Developer PowerShell でリポジトリ直下から実行します。
 復元スクリプトはバージョンを固定した依存ソースと OpenSSL パッケージを取得します。VS のビルド中に自動ダウンロードはしません。
-公開版と同じ「インターネットで招待テキスト」も使う場合は、最初の CMake 構成前にオプションのヘルパーを \`pwsh -File .\installer\Restore-Cloudflared.ps1\` で準備します。LAN の4桁接続だけなら不要です。
+公開版と同じ「インターネットで招待テキスト」も使う場合は、最初の CMake 構成前にオプションのヘルパーを `pwsh -File .\installer\Restore-Cloudflared.ps1` で準備します。LAN の4桁接続だけなら不要です。
 
 ```powershell
 Get-Command cmake, git, tar, msbuild
