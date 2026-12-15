@@ -2,6 +2,7 @@
 // no desktop is read, and no keys, clicks or clipboard events reach Windows.
 #include "input/targets.h"
 #include "input/activity.h"
+#include "input/hud_avoidance.h"
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -42,7 +43,8 @@ struct Fixture {
     bool move_ok{true}, cursor_ok{true}, send_ok{true}, up_ok{true};
     bool local_on_move{}, change_on_move{}, focus_change_on_text{};
     bool horizontal{}, local_escape{}, local_on_probe{}, resize_on_probe{}, revoke_on_probe{};
-    int cursor_lag{}, probes{};
+    int cursor_lag{}, probes{}, hud_requests{};
+    bool hud_hit{}, hud_stays{}, hud_timeout{}, local_on_hud{}, revoke_on_hud{};
     int starts{}, stops{}, last_delta{}, moves{}, wheel_count{}, busy_count{};
     HWND foreground{app}, at{app}, capture{};
     TargetKind kind{TargetKind::Application};
@@ -67,7 +69,19 @@ struct Fixture {
                (press.valid(kind, target, foreground, capture) ||
                 press.pending(kind, target, foreground, capture, at, pixel, nullptr, time));
     }
-    HWND pointer_target(POINT p, HWND dragging, bool require_focus) const {
+    bool avoid_hud(POINT, HWND, uint64_t generation) {
+        ++hud_requests;
+        if (!hud_hit || generation != fixture_generation || hud_timeout) return false;
+        if (local_on_hud) local = true;
+        if (revoke_on_hud) ++gate;
+        hud_hit = hud_stays;
+        return true;
+    }
+    HWND pointer_target(POINT p, HWND dragging, bool require_focus, bool* hit_hud = nullptr) const {
+        if (hud_hit) {
+            if (hit_hud) *hit_hud = true;
+            return nullptr;
+        }
         if (p.x < display.left || p.y < display.top || p.x >= display.right || p.y >= display.bottom ||
             (capture && capture != dragging) || !target_bounds(kind, display, frame, require_focus))
             return nullptr;
@@ -167,6 +181,127 @@ void geometry() {
         CHECK(exact);
     }
 }
+void sharing_bar() {
+    constexpr RECT work{-2560, -544, 0, 848};
+    constexpr POINT cursor{-2500, 50};
+    RECT destination{};
+    for (const int dpi : {96, 120, 144, 192}) {
+        for (const int width : {294, 760}) {
+            const LONG w = (width * dpi + 48) / 96;
+            const LONG h = (56 * dpi + 48) / 96;
+            const LONG x = display.left + (display.right - display.left - w) / 2;
+            const LONG y = display.top + (10 * dpi + 48) / 96;
+            const RECT bar{x, y, x + w, y + h};
+            const POINT first{x, y}, last{x + w - 1, y + h - 1};
+            CHECK(hud_destination(display, work, bar, first, cursor, destination));
+            CHECK(inside(work, destination) && destination.top >= bar.bottom &&
+                  destination.left == bar.left && destination.right == bar.right &&
+                  destination.bottom - destination.top == h);
+            CHECK(hud_destination(display, work, bar, last, cursor, destination));
+            const RECT bottom = destination;
+            const POINT lower{bottom.left, bottom.top};
+            CHECK(hud_destination(display, work, bottom, lower, cursor, destination));
+            CHECK(destination.bottom <= bottom.top && inside(work, destination));
+            CHECK(hud_destination(display, work, bar, first, lower, destination));
+            CHECK(!hud_contains(destination, lower) && !hud_contains(destination, first));
+            CHECK(!hud_destination(display, work, bar, first, last, destination));
+            CHECK(!hud_destination(display, work, bar, {bar.right,y}, cursor, destination));
+            CHECK(!hud_destination(display, work, bar, {x,bar.bottom}, cursor, destination));
+        }
+    }
+    CHECK(!hud_destination(display, display, display, {-2,0}, cursor, destination));
+    CHECK(!hud_destination(display, {-2561,-544,0,847}, display, {-2,0}, cursor, destination));
+    CHECK(!hud_destination(display, work, {-2561,-540,0,-500}, {-2,-520}, cursor, destination));
+    CHECK(!hud_destination(display, work, {}, {-2,-520}, cursor, destination));
+    CHECK(!hud_monitor({LONG_MIN, 0, LONG_MAX, 1}));
+    CHECK(!hud_monitor({0, 0, 65537, 1}));
+    POINT decoded{};
+    LPARAM data{};
+    constexpr RECT extreme{LONG_MIN, LONG_MAX-65536, LONG_MIN+65536, LONG_MAX};
+    for (const POINT point : {POINT{extreme.left,extreme.top}, {extreme.right-1,extreme.bottom-1}}) {
+        CHECK(pack_hud_point(extreme, point, 0xfffffffdU, data));
+        CHECK(unpack_hud_point(extreme, data, 0, decoded));
+        CHECK(decoded.x == point.x && decoded.y == point.y);
+        CHECK(!unpack_hud_point(extreme, data, hud_wait_ms, decoded));
+        CHECK(!unpack_hud_point(extreme, data, 0xfffffffcU, decoded));
+    }
+    CHECK(!pack_hud_point(display, {display.right,display.top}, 1, data));
+    CHECK(!pack_hud_point({}, cursor, 1, data));
+    CHECK(!unpack_hud_point(display, data, 0, decoded));
+
+    Fixture h;
+    Guard g(h);
+    enable(g, h);
+    const auto move = event(InputOp::Move);
+    h.hud_hit = true;
+    for (const auto op : {InputOp::LeftDown, InputOp::MiddleDown, InputOp::RightDown,
+                          InputOp::Wheel, InputOp::HWheel}) {
+        auto e = event(op);
+        e.delta = 120;
+        CHECK(!g.deliver(e));
+    }
+    auto stale = move;
+    ++stale.monitor;
+    CHECK(!g.deliver(stale));
+    CHECK(g.deliver(event(InputOp::KeyDown, VK_SHIFT)));
+    CHECK(!g.deliver(move) && !h.keys.back().down);
+    h.local = true;
+    CHECK(!g.deliver(move));
+    h.time += 899;
+    CHECK(!g.deliver(move));
+    ++h.time;
+    CHECK(!h.hud_requests && !h.moves && !h.wheel_count && h.buttons.empty());
+    CHECK(g.deliver(move) && h.hud_requests == 1 && h.moves == 1);
+    CHECK(g.deliver(event(InputOp::LeftDown)));
+    h.hud_hit = true;
+    CHECK(g.deliver(move) && h.hud_requests == 2 && h.moves == 3);
+    CHECK(g.deliver(event(InputOp::LeftUp)));
+    CHECK(h.buttons.size() == 2 && !h.buttons.back().down);
+    const int moves = h.moves;
+    h.hud_hit = h.hud_timeout = true;
+    CHECK(!g.deliver(move) && h.hud_requests == 3);
+    h.hud_timeout = false;
+    h.hud_stays = true; // The reply itself is never an authorization.
+    CHECK(!g.deliver(move) && h.hud_requests == 4);
+    h.hud_stays = false;
+    h.frame.right += 1; // Application newly exposed across another monitor.
+    CHECK(!g.deliver(move) && h.hud_requests == 5);
+    CHECK(!g.deliver(move) && h.hud_requests == 5);
+    h.frame = display;
+    h.hud_hit = h.local_on_hud = true;
+    CHECK(!g.deliver(move) && h.hud_requests == 6);
+    h.local_on_hud = false;
+    h.time += 900;
+    h.hud_hit = h.revoke_on_hud = true;
+    CHECK(!g.deliver(move) && h.hud_requests == 7);
+    CHECK(!g.active() && h.moves == moves && h.buttons.size() == 2);
+
+    // Losing ownership while crossing a bar cannot replay the drag or leave
+    // a held button behind. A foreign capture and denied target stay blocked.
+    for (const int reason : {0, 1, 2, 3}) {
+        Fixture drag;
+        Guard policy(drag);
+        enable(policy, drag);
+        CHECK(policy.deliver(event(InputOp::LeftDown)));
+        drag.hud_hit = true;
+        if (reason == 0) drag.revoke_on_hud = true;
+        if (reason == 1) drag.local_on_hud = true;
+        if (reason == 2) drag.capture = other;
+        if (reason == 3) drag.hud_timeout = true;
+        CHECK(!policy.deliver(move));
+        CHECK(drag.moves == 1 && drag.buttons.size() == 2 && !drag.buttons.back().down);
+        CHECK(drag.hud_requests == (reason == 2 ? 0 : 1));
+        CHECK(!policy.deliver(event(InputOp::LeftUp)) && drag.buttons.size() == 2);
+    }
+    Fixture invalid;
+    Guard blocked(invalid);
+    enable(blocked, invalid);
+    invalid.kind = TargetKind::Deny;
+    invalid.hud_hit = true;
+    CHECK(!blocked.deliver(move) && invalid.hud_requests == 1 && !invalid.moves);
+    CHECK(!blocked.deliver(event(InputOp::LeftDown)) && invalid.buttons.empty());
+}
+
 void desktop_targets() {
     constexpr DWORD shell = 42, me = 11, untrusted = 37;
     constexpr auto deny = TargetKind::Deny, desktop = TargetKind::Desktop;
@@ -720,6 +855,7 @@ void interruption() {
 
 int main() {
     geometry();
+    sharing_bar();
     desktop_targets();
     routing();
     local_metadata();

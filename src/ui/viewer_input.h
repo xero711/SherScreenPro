@@ -23,6 +23,23 @@ inline bool same(Rect a,Rect b) noexcept {
     return a.l==b.l && a.t==b.t && a.r==b.r && a.b==b.b;
 }
 
+// Passive status banners must stay visible, but not mask the same part of
+// the desktop on every refresh. Keep the last slot until approached, so the
+// notice cannot oscillate as the pointer crosses the middle of the frame.
+inline bool near_notice(Rect r,Point p) noexcept {
+    constexpr float pad=24.f;
+    return r.w()>0 && r.h()>0 && Rect{r.l-pad,r.t-pad,r.r+pad,r.b+pad}.contains(p);
+}
+inline Rect notice_rect(float width,float height,bool control,Rect prior,Point p) noexcept {
+    const float left=(width-545.f)*.5f;
+    const Rect top{left,69,left+545,109};
+    const Rect bottom{left,height-53,left+545,height-13};
+    if(!control || bottom.t<top.b+48.f)return top;
+    bool lower=prior.t>top.b;
+    if(near_notice(lower?bottom:top,p))lower=!lower;
+    return lower?bottom:top;
+}
+
 enum class Result { Ignore, Send, Release };
 inline Result pointer(UINT msg,WPARAM w,unsigned held,unsigned& next,InputEvent& e) noexcept {
     next=held;

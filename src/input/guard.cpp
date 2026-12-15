@@ -1,5 +1,6 @@
 #include "input/guard.h"
 #include "input/activity.h"
+#include "input/hud_avoidance.h"
 #include "input/targets.h"
 
 #include <dwmapi.h>
@@ -138,6 +139,7 @@ public:
         monitor_ = monitor;
         display_ = MonitorFromRect(&monitor_, MONITOR_DEFAULTTONULL);
         hud_ = hud;
+        hud_retry_at_ = 0;
         activity_ = {};
         healthy_until_ = 0;
         cache_ = {};
@@ -237,11 +239,41 @@ public:
         return GetGUIThreadInfo(0, &info) && drag_for(target, info);
     }
 
-    HWND pointer_target(POINT pos, HWND dragging, bool require_focus) const noexcept {
+    // Only the user's visible, capture-excluded Stop bar may change anchors.
+    // No cross-thread pointers, no unbounded wait, no retry of the input itself.
+    bool avoid_hud(POINT pos, HWND dragging, uint64_t generation) noexcept {
+        if (op_ != InputOp::Move || !generation || now() < hud_retry_at_ ||
+            !check_healthy() || WindowFromPoint(pos) != hud_) return false;
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetGUIThreadInfo(0, &info) || input_detail::menu_mode(info.flags) ||
+            (dragging ? !drag_for(dragging, info, &pos)
+                      : (info.hwndCapture || (info.flags & GUI_INMOVESIZE)))) return false;
+        LPARAM data{};
+        if (!input_detail::pack_hud_point(monitor_, pos, input_detail::hud_tick(), data) ||
+            !ticket.current()) return false;
+        hud_retry_at_ = now() + input_detail::hud_cooldown_ms;
+        DWORD_PTR moved{};
+        const auto sent = SendMessageTimeoutW(hud_, input_detail::hud_avoid_message,
+            static_cast<WPARAM>(generation), data, SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            input_detail::hud_wait_ms, &moved);
+        // Never carry cached health or target metadata over an anchor change.
+        healthy_until_ = 0;
+        cache_ = {};
+        return sent && moved == 1 && ticket.current();
+    }
+
+    HWND pointer_target(POINT pos, HWND dragging, bool require_focus,
+                        bool* hit_hud = nullptr) const noexcept {
         RECT clip{};
         if (!PtInRect(&monitor_, pos) || MonitorFromPoint(pos, MONITOR_DEFAULTTONULL) != display_ ||
             !GetClipCursor(&clip) || !PtInRect(&clip, pos)) return nullptr;
-        const HWND leaf = WindowFromPoint(pos), target = root_of(leaf);
+        const HWND leaf = WindowFromPoint(pos);
+        if (leaf && leaf == hud_) {
+            if (hit_hud) *hit_hud = true;
+            return nullptr;
+        }
+        const HWND target = root_of(leaf);
         const auto kind = allowed(target, require_focus);
         if (!related(leaf, target, kind)) return nullptr;
         GUITHREADINFO info{};
@@ -418,6 +450,7 @@ private:
 
     mutable Activity activity_{};
     mutable uint64_t healthy_until_{};
+    uint64_t hud_retry_at_{};
     mutable FrameCache cache_{};
     mutable input_detail::PressOwner press_{};
     mutable POINT verified_point_{};

@@ -449,6 +449,11 @@ bool Shell::position_host(uint64_t id,bool approving) {
                      SWP_NOACTIVATE|SWP_SHOWWINDOW))return false;
     RECT actual{};
     if(!IsWindowVisible(hud_.hwnd) || !GetWindowRect(hud_.hwnd,&actual) || !in_rect(actual,r)) return false;
+    // If the desktop cannot allocate a region, leave Stop visible. Keep
+    // capture exclusion mandatory before publishing the bar to the guard.
+    if(!round_sharing_bar(hud_.hwnd,dpi))SetWindowRgn(hud_.hwnd,nullptr,TRUE);
+    DWORD affinity{};
+    if(!GetWindowDisplayAffinity(hud_.hwnd,&affinity) || affinity!=affinity_exclude)return false;
     hud_.invalidate();UpdateWindow(hud_.hwnd);
     if(hud_errors_)return false;
     engine_.set_hud(hud_.hwnd,hot_);

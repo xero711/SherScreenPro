@@ -293,7 +293,14 @@ private:
         if (button && (down ? button_ != 0 : button_ != button)) return false;
         POINT pos{};
         if (!to_pixel(monitor_, e.x, e.y, pos)) return false;
-        const HWND target = host_.pointer_target(pos, drag_target_, wheel || key_count_ != 0);
+        bool hit_hud{};
+        HWND target = host_.pointer_target(pos, drag_target_, wheel || key_count_ != 0, &hit_hud);
+        // Only motion without held keys may ask the host to move its bar.
+        // An existing drag must still pass its owner and capture checks. Never
+        // click through, replay an action, or trust the newly exposed target.
+        if (!target && hit_hud && e.op == InputOp::Move && !key_count_ && ready() &&
+            host_.avoid_hud(pos, drag_target_, generation_))
+            target = host_.pointer_target(pos, drag_target_, false);
         if (!target || (keyboard_target_ && keyboard_target_ != target) || !ready()) return false;
         if (!host_.move(pos)) return failed();
         if (e.op == InputOp::Move) return true;

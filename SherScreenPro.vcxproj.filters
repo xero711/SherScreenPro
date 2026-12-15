@@ -66,6 +66,7 @@
     <ClCompile Include="src\input\guard.cpp"><Filter>input</Filter></ClCompile>
     <ClInclude Include="src\input\guard.h"><Filter>input</Filter></ClInclude>
     <ClInclude Include="src\input\policy.h"><Filter>input</Filter></ClInclude>
+    <ClInclude Include="src\input\hud_avoidance.h"><Filter>input</Filter></ClInclude>
     <ClInclude Include="src\input\targets.h"><Filter>input</Filter></ClInclude>
     <ClInclude Include="src\network\peer_batch.h"><Filter>network</Filter></ClInclude>
     <ClCompile Include="src\network\peer.cpp"><Filter>network</Filter></ClCompile>

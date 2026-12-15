@@ -44,6 +44,19 @@ void Canvas::fill(Rect r,Color c,float radius,float opacity) {
     if(radius>0) target->FillRoundedRectangle({d2d(r),radius,radius},ink(c,opacity));
     else target->FillRectangle(d2d(r),ink(c,opacity));
 }
+bool round_sharing_bar(HWND window,int dpi) noexcept {
+    RECT r{};
+    if(!window || dpi<=0 || !GetClientRect(window,&r) || r.right<2 || r.bottom<2)return false;
+    const int diameter=MulDiv(sharing_bar_radius*2,dpi,96);
+    if(diameter<2)return false;
+    // HUD is a borderless WS_POPUP, so its client and window origins match.
+    HRGN corners=CreateRoundRectRgn(0,0,r.right+1,r.bottom+1,diameter,diameter);
+    if(!corners)return false;
+    if(SetWindowRgn(window,corners,TRUE))return true; // The window now owns it.
+    DeleteObject(corners);
+    return false;
+}
+
 void Canvas::border(Rect r,Color c,float radius,float width,float opacity) {
     if(!brush || r.w()<=0 || r.h()<=0) return;
     target->DrawRoundedRectangle({d2d(r),radius,radius},ink(c,opacity),width);

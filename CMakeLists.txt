@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SherScreenPro VERSION 1.0.3 LANGUAGES CXX)
+project(SherScreenPro VERSION 1.0.5 LANGUAGES CXX)
 if (NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use MSVC x64 on Windows")
 endif()

@@ -536,8 +536,14 @@ void Shell::toolbar(Canvas& c,Surface& s) {
     const bool bar=s.hwnd==hud_.hwnd;
     constexpr float height=56;
     const float w=s.w;
-    c.fill(box(0,0,w,height),t.card);
-    c.line({0,height-.5f},{w,height-.5f},t.line);
+    if(bar) {
+        c.fill(box(0,0,w,height),t.card,static_cast<float>(sharing_bar_radius));
+        c.border(box(.5f,.5f,w-1.f,height-1.f),t.line,
+                 static_cast<float>(sharing_bar_radius)-.5f);
+    }else {
+        c.fill(box(0,0,w,height),t.card);
+        c.line({0,height-.5f},{w,height-.5f},t.line);
+    }
     float x=9;
     auto button=[&](Command id,float width,std::wstring_view label,Icon icon,
                     Variant variant,bool enable,std::wstring_view hint,bool dropdown=false) {
@@ -557,12 +563,17 @@ void Shell::toolbar(Canvas& c,Surface& s) {
                          mode_==Mode::Control?tr(L"遠隔操作",L"Control"):
                          mode_==Mode::Draw?tr(L"書き込み中",L"Drawing"):tr(L"閲覧中",L"Viewing");
         const auto status=remote && bar?t.danger:t.accent;
+        if(bar) {
+            const auto badge=box(x-1,8,114,40);
+            c.fill(badge,remote?t.danger_soft:t.soft,11);
+            c.border(badge,remote?t.danger:t.line,11,1,remote?.35f:1.f);
+        }
         c.circle({x+9,28},4.5f,status);
         if(bar && (p.audio || snap_.audio_failed) && !draining_) {
-            c.text(state,box(x+21,4,99,24),14,status,true);
+            c.text(state,box(x+21,8,88,21),14,status,true);
             c.text(snap_.audio_failed?tr(L"音声エラー",L"Audio error"):tr(L"PC音声共有中",L"Audio on"),
-                   box(x+21,28,99,21),12.5f,snap_.audio_failed?t.danger:t.accent,true);
-        }else c.text(state,box(x+21,9,102,37),14.5f,status,true);
+                   box(x+21,28,88,19),12.5f,snap_.audio_failed?t.danger:t.accent,true);
+        }else c.text(state,box(x+21,9,bar?88.f:102.f,37),14.5f,status,true);
         x+=120;
     }
     const bool compact=!bar && w<830.f;
@@ -667,7 +678,7 @@ void Shell::watch(Canvas& c,Surface& s) {
     }
     if(stats_)statistics(c,s);
     if(!notice_.empty()) {
-        const auto rec=box((s.w-545)*.5f,69,545,40);
+        const auto rec=viewer_input::notice_rect(s.w,s.h,mode_==Mode::Control,notice_box_,s.pointer);
         notice_box_=rec;
         c.fill(rec,0x102321,10,.94f);c.text(notice_,pad(rec,12,0),14,0xECFFF7,true,center);
     }
@@ -826,7 +837,8 @@ void Shell::paint(HWND hwnd) {
     Canvas c(graphics_,rt);
     s.actions.clear();
     if(main) {
-        tip_={};indicator_={};notice_box_={};stats_area_={};
+        tip_={};indicator_={};stats_area_={};
+        if(!viewer() || notice_.empty())notice_box_={};
         update_edits();
         if(viewer())watch(c,s);else dashboard(c,s);
         if(dialog_!=Dialog::None)dialog_view(c,s);

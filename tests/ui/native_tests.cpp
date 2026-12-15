@@ -459,6 +459,22 @@ struct NativeUiTests {
         // At every scale, the first and last physical pixels remain distinct,
         // endpoint-exact and never extend into the surrounding letterbox.
         for(float scale:{.65f,.9f,1.f,1.25f,1.5f,1.75f,2.f,2.5f}) {
+            const float width=std::round(1279*scale)/scale,height=std::round(851*scale)/scale;
+            const auto top=viewer_input::notice_rect(width,height,true,{},Point{-1,-1});
+            const auto approach=Point{std::round(width*.5f*scale)/scale,std::round((top.b+14)*scale)/scale};
+            CHECK(!top.contains(approach) && viewer_input::near_notice(top,approach));
+            CHECK(!viewer_input::near_notice({},Point{0,0}));
+            const auto low=viewer_input::notice_rect(width,height,true,top,approach);
+            CHECK(low.t>top.b && low.b<height && !viewer_input::near_notice(low,approach));
+            CHECK(viewer_input::same(low,viewer_input::notice_rect(width,height,true,low,approach)));
+            CHECK(viewer_input::same(top,viewer_input::notice_rect(width,height,false,low,approach)));
+            // A jump from the bottom notice to the top and back cannot land
+            // on an overlay under fractional DPI; the previous slot stays
+            // sticky as long as it is clear of the local pointer.
+            for(auto location:{Point{low.l,low.t},Point{low.r-1,low.b-1}}) {
+                CHECK(viewer_input::same(top,viewer_input::notice_rect(width,height,true,low,location)));
+                CHECK(viewer_input::same(top,viewer_input::notice_rect(width,height,true,top,location)));
+            }
             for(auto size:{Point{2560,1440},Point{1080,1920},Point{1366,768},Point{1024,768}}) {
                 const auto v=viewer_input::viewport(1279,851,scale,size.x,size.y);
                 const auto dips=viewer_input::in_dips(v,scale);
@@ -560,13 +576,39 @@ struct NativeUiTests {
             snapshot_data.permissions.keyboard=true; // different grant than the user reviewed
             app.confirm();
             CHECK(app.mode_==Mode::View && app.dialog_==Dialog::None);
-            app.notice_.clear();app.command(Command::Control,m);app.confirm();
+            app.notice_.clear();
+            app.command(Command::Stats,m);app.paint(m.hwnd);
+            CHECK(app.stats_ && m.find(Command::Dismiss));
+            const auto panel=app.stats_area_;
+            const Point obscured{panel.l+48,panel.t+120};
+            CHECK(app.video_area_.contains(obscured) && app.over_video_controls(obscured));
+            app.command(Command::Control,m);app.confirm();
             CHECK(app.mode_==Mode::Control && !app.shown_control_);
             layout(app,m,830,570,en?L"en-controlling":L"ja-controlling",save);
             CHECK(m.find(Command::Type)->enabled && m.find(Command::View)->enabled);
             app.paint(m.hwnd);
             CHECK(app.shown_control_ && app.indicator_.w()==0 && app.video_pixels_.h()>1);
             CHECK(!app.over_video_controls({m.w*.5f,m.h-28}));
+            CHECK(!app.stats_ && !m.find(Command::Dismiss) && !app.over_video_controls(obscured));
+            // A network-resume banner used to block a top-center strip for 3.8 s.
+            // Verify its real hit target moves with the painting, not through it.
+            m.pointer={-1,-1};
+            app.notify(L"Fresh video received. Control resumed.");app.paint(m.hwnd);
+            for(int pass=0;pass<4;++pass) {
+                const auto box=app.notice_box_;
+                CHECK(std::abs(box.w()-545)<.01f && std::abs(box.h()-40)<.01f && box.t>=56 && box.b<m.h);
+                m.pointer={m.w*.5f,box.t+20};
+                CHECK(app.over_video_controls(m.pointer));
+                app.paint(m.hwnd);
+                CHECK(!app.over_video_controls(m.pointer));
+                CHECK(app.over_video_controls({m.w*.5f,app.notice_box_.t+20}));
+            }
+            m.pointer={-1,-1};app.notice_.clear();app.paint(m.hwnd);
+            CHECK(!app.notice_box_.w() && controls.empty() && !app.remote_allowed());
+            // No activation without a foreground and a fresh video lease.
+            for(UINT msg:{WM_MOUSEMOVE,WM_LBUTTONDOWN,WM_RBUTTONDOWN,WM_MOUSEWHEEL})
+                app.control_mouse(msg,0,{app.video_pixels_.l+1,app.video_pixels_.t+1});
+            CHECK(controls.empty() && !app.holding_input());
             // Simulate owned controls, never inject them into the operating system.
             app.remote_buttons_=1;app.remote_keys_[VK_CONTROL]=3;app.ime_=true;
             const auto before=releases;
@@ -914,6 +956,28 @@ struct NativeUiTests {
         std::printf("PASS: %u capture checks (private HWND affinity only, no screen capture).\n",unsigned(checks));
         return 0;
     }
+    static void sharing_bar_shape(HWND bar) {
+        for(int dpi:{96,144,192}) {
+            const int width=MulDiv(294,dpi,96), height=MulDiv(56,dpi,96);
+            CHECK(SetWindowPos(bar,nullptr,0,0,width,height,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER));
+            DWORD affinity{};
+            const bool check_affinity=GetWindowDisplayAffinity(bar,&affinity)!=FALSE;
+            CHECK(round_sharing_bar(bar,dpi));
+            HRGN region=CreateRectRgn(0,0,0,0);
+            CHECK(region && GetWindowRgn(bar,region)!=ERROR);
+            CHECK(!PtInRegion(region,0,0) && !PtInRegion(region,width-1,0));
+            CHECK(!PtInRegion(region,0,height-1) && !PtInRegion(region,width-1,height-1));
+            CHECK(PtInRegion(region,width/2,0) && PtInRegion(region,width/2,height-1));
+            CHECK(PtInRegion(region,width-MulDiv(61,dpi,96),height/2)); // Stop.
+            CHECK(PtInRegion(region,MulDiv(25,dpi,96),height/2));       // Fold/unfold.
+            CHECK(DeleteObject(region));
+            if(check_affinity) {
+                DWORD after{};
+                CHECK(GetWindowDisplayAffinity(bar,&after) && after==affinity);
+            }
+        }
+        CHECK(SetWindowRgn(bar,nullptr,FALSE));
+    }
     static void run(bool save) {
         mapping();
         Engine e;Shell app(GetModuleHandleW(nullptr),e);
@@ -926,6 +990,7 @@ struct NativeUiTests {
         app.config_.en=false;app.theme_=Theme::make(false);
         app.config_.quality=Quality{};
         auto& m=app.main_;auto& h=app.hud_;
+        sharing_bar_shape(h.hwnd);
         high_rate(app,save);
         layout(app,m,954,640,L"ja-home",save);
         // Custom Direct2D dropdowns: Monitor, Quality, Settings Theme/Size.

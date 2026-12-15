@@ -105,6 +105,7 @@
     <ClCompile Include="src\input\guard.cpp" />
     <ClInclude Include="src\input\guard.h" />
     <ClInclude Include="src\input\policy.h" />
+    <ClInclude Include="src\input\hud_avoidance.h" />
     <ClInclude Include="src\input\targets.h" />
     <ClInclude Include="src\network\peer_batch.h" />
     <ClCompile Include="src\network\peer.cpp" />

@@ -13,6 +13,8 @@ using ink::Point;
 using ink::Rect;
 using Color = uint32_t;
 constexpr Rect box(float x,float y,float w,float h) noexcept { return {x,y,x+w,y+h}; }
+inline constexpr int sharing_bar_radius = 15; // DIPs; shared by GDI clipping and D2D art.
+bool round_sharing_bar(HWND window,int dpi) noexcept;
 constexpr D2D1_RECT_F d2d(Rect r) noexcept {return {r.l,r.t,r.r,r.b};}
 inline D2D1_POINT_2F d2d(Point p) noexcept {return {p.x,p.y};}
 inline COLORREF colorref(Color c) noexcept {return RGB((c>>16)&255,(c>>8)&255,c&255);}

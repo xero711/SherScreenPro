@@ -1,5 +1,6 @@
 #include "ui/shell.h"
 #include "ui/viewer_input.h"
+#include "input/hud_avoidance.h"
 #include <commctrl.h>
 #include <imm.h>
 #include <windowsx.h>
@@ -27,6 +28,9 @@ void Shell::set_mode(Mode mode) {
     if(mode==Mode::Draw && !can_draw())return;
     if(mode==Mode::Control && (!viewer() || !(snap_.permissions.mouse || snap_.permissions.keyboard))) return;
     if(mode!=mode_) {cancel_stroke();release_input();shown_control_=false;display_paused_=false;}
+    // Stats already exits Control. Make the reverse transition symmetric:
+    // never start a remote drag with the previous stats panel covering it.
+    if(mode==Mode::Control)stats_=false;
     mode_=mode; overlay_dirty_=true;
     if(host() && !publish_layer()) {stop();return;}
     if(viewer()&&mode!=Mode::View)SetFocus(main_.hwnd);
@@ -120,6 +124,25 @@ void Shell::control_mouse(UINT msg,WPARAM w,Point pixels) {
     }
     const auto q=video_pixels_.normalize(pixels);
     const Point p{pixels.x/main_.scale,pixels.y/main_.scale};
+    if(q && msg==WM_MOUSEMOVE && (tip_.contains(p) || viewer_input::near_notice(notice_box_,p))) {
+        // Usually the margin moves the banner before the next pointer sample.
+        // A fast jump can land directly on the old tooltip or banner. Only a
+        // successful paint may uncover that point; never replay a click or
+        // wheel message against content that was hidden when it arrived.
+        main_.invalidate();
+        if(tip_.contains(p) || notice_box_.contains(p)) {
+            const auto old=video_pixels_;
+            const auto scale=main_.scale;
+            const auto buttons=remote_buttons_;
+            const auto display=presented_->display;
+            if(!UpdateWindow(main_.hwnd) || !remote_allowed() || !shown_control_ ||
+               !snap_.permissions.mouse || presented_->display!=display || remote_buttons_!=buttons ||
+               main_.scale!=scale || !viewer_input::same(old,video_pixels_)) {
+                if(remote_buttons_)release_input();
+                return;
+            }
+        }
+    }
     if(!q || over_video_controls(p)) {
         if(remote_buttons_)release_input();
         return;
@@ -464,6 +487,34 @@ LRESULT Shell::message(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     }
     case WM_TIMER:if(main && w==timer_id){tick();return 0;}break;
     case WM_APP+1:if(main){tick();return 0;}break;
+    case input_detail::hud_avoid_message: {
+        // The guard waits briefly for this one layout change. Do not call the
+        // engine, activate a window, change z-order, or hide the Stop control.
+        if(hwnd!=hud_.hwnd || !host() || !snap_.session || !w || w!=snap_.monitor ||
+           !snap_.permissions.view || !snap_.permissions.mouse || !hot_ || !session_watch_ ||
+           !hud_ok_ || !restricted_ || hud_errors_ || switching_ || draining_ || stopping_ ||
+           in_tick_ || menu_.open || dialog_!=Dialog::None || mode_==Mode::Draw ||
+           pending_stroke_ || hud_.press!=Command::None || GetCapture())return 0;
+        RECT bar{},next{};
+        POINT request{},cursor{};
+        MONITORINFO info{sizeof(info)};
+        DWORD affinity{};
+        constexpr LONG_PTR styles=WS_EX_TOPMOST|WS_EX_NOACTIVATE;
+        if((InSendMessageEx(nullptr)&(ISMEX_SEND|ISMEX_REPLIED))!=ISMEX_SEND ||
+           !IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsWindowEnabled(hwnd) ||
+           (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&styles)!=styles ||
+           !GetWindowDisplayAffinity(hwnd,&affinity) || affinity!=0x11 ||
+           !GetWindowRect(hwnd,&bar) ||
+           !GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONULL),&info) ||
+           !EqualRect(&info.rcMonitor,&host_rect_) ||
+           !input_detail::unpack_hud_point(host_rect_,l,input_detail::hud_tick(),request) ||
+           WindowFromPoint(request)!=hwnd || !GetCursorPos(&cursor) ||
+           !input_detail::hud_destination(host_rect_,info.rcWork,bar,request,cursor,next) ||
+           (InSendMessageEx(nullptr)&ISMEX_REPLIED))return 0;
+        if(!SetWindowPos(hwnd,nullptr,next.left,next.top,0,0,
+                         SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER))return 0;
+        return GetWindowRect(hwnd,&bar) && EqualRect(&bar,&next);
+    }
     case WM_MOUSEACTIVATE:if(!main)return MA_NOACTIVATE;break;
     case WM_GETMINMAXINFO:if(main && !fullscreen_) {
         auto* lim=reinterpret_cast<MINMAXINFO*>(l);
