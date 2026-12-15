@@ -47,17 +47,17 @@ int main(int argc,char** argv){
         std::cout<<"GitHub check status "<<int(r.status)<<'\n';
         return r.status==Status::NoManifest || r.status==Status::Current || r.status==Status::Available ?0:1;
     }
-    CHECK(version("1.0.6")==current);
+    CHECK(version("1.0.7")==current);
     CHECK(*version("1.0.10")>*version("1.0.6"));
     CHECK(*version("2.0.0")>*version("1.65535.65535"));
     for(const auto* v:{"v1.0.6","01.0.6","1.0.-6","1. 0.6","1.0.6-beta","1.0","1.0.6.0","1.0.65536","1.0.6\n","","1..6","1.0.6/","1.0.99999999999999"}){CHECK(!version(v));}
-    const auto text="SherScreenPro-update-v1\nversion 1.0.7\nsetup 5000 "+std::string(64,'a')+"\nzip 3000 "+std::string(64,'b')+"\n";
+    const auto text="SherScreenPro-update-v1\nversion 1.0.8\nsetup 5000 "+std::string(64,'a')+"\nzip 3000 "+std::string(64,'b')+"\n";
     const auto [signed_text,pub]=sign(text);
     const auto rel=verify(signed_text,pub);
-    CHECK(rel && rel->version>current && rel->label==L"1.0.7" && rel->setup.size==5000 && rel->zip.sha[5]==0xbb);
+    CHECK(rel && rel->version>current && rel->label==L"1.0.8" && rel->setup.size==5000 && rel->zip.sha[5]==0xbb);
     const auto [older,oldpub]=sign("SherScreenPro-update-v1\nversion 1.0.5\n"+text.substr(text.find("setup ")));
     CHECK(verify(older,oldpub)->version<current);
-    const auto [invalid,badpub]=sign("SherScreenPro-update-v1\nversion 1.0.7\nsetup 999999999 "+std::string(64,'a')+"\nzip 3000 "+std::string(64,'b')+"\n");
+    const auto [invalid,badpub]=sign("SherScreenPro-update-v1\nversion 1.0.8\nsetup 999999999 "+std::string(64,'a')+"\nzip 3000 "+std::string(64,'b')+"\n");
     CHECK(!verify(invalid,badpub));
     CHECK(!verify(signed_text,std::string(144,'0')));
     CHECK(!verify(signed_text+"extra\n",pub));

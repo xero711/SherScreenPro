@@ -1,4 +1,5 @@
 #include "network/peer_batch.h"
+#include "app/input_lease.h"
 #include <array>
 #include <cstdio>
 
@@ -81,6 +82,36 @@ void all_lane_subsets(){
         }
     }
 }
+void position_backpressure(){
+    CHECK(!detail::position_writable(SIZE_MAX,66));
+    CHECK(!detail::position_writable(0,0));
+    CHECK(!detail::position_writable(0,257));
+    for(size_t n=1;n<=256;++n){
+        CHECK(detail::position_writable(0,n));
+        CHECK(!detail::position_writable(1,n));
+        CHECK(!detail::position_writable(16*1024,n));
+    }
+    // Model a blocked outgoing queue for one second at 250 Hz with
+    // 66-byte wire messages. Count admissions, not end-to-end latency.
+    size_t old_bytes{},new_bytes{};
+    unsigned old_count{},new_count{},latest{};
+    LatestMotion<unsigned> q;
+    auto send=[&](unsigned sample,uint64_t){
+        if(!detail::position_writable(new_bytes,66))return MotionResult::Busy;
+        new_bytes+=66;++new_count;latest=sample;return MotionResult::Sent;
+    };
+    for(unsigned i=0;i<250;++i){
+        if(old_bytes<=16*1024){old_bytes+=66;++old_count;}
+        const auto time=1'000'000+i*4000ULL;
+        q.offer(i,time);q.flush(time,false,send);
+        CHECK(new_count==1 && new_bytes==66);
+    }
+    CHECK(old_count==249 && new_count==1 && q.pending());
+    new_bytes=0;q.flush(2'000'000,false,send);
+    CHECK(!q.pending() && latest==249 && new_count==2);
+    std::printf("Modeled 1s backlog: old=%u messages (16 KiB gate), new=%u and one replaceable point; latest=%u after drain\n",
+                old_count,new_count-1,latest);
+}
 void interleave(){
     Fixture f(12);
     f.add(Lane::Video,96,16u*1024);
@@ -104,6 +135,7 @@ void interleave(){
 
 int main(){
     try{
+        position_backpressure();
         all_lane_subsets();
         interleave();
         std::printf("PASS: %u peer-batch checks\n",checks);

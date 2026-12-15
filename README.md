@@ -1,10 +1,10 @@
-# SherScreenPro 1.0.6
+# SherScreenPro 1.0.7
 
 Windows x64向けの画面共有・PC音声・書き込み・遠隔操作アプリです。共有側の承認がない間、映像・音声・操作権限は送られません。
 
 ## ダウンロード
 
-[GitHub Releases](https://github.com/xero711/SherScreenPro/releases/tag/v1.0.6) から入手できます。両方のPCを同じ版に更新してください。ポータブルZIPはファイルをすべて展開してから SherScreenPro.exe を開きます。配布バイナリは未署名です。
+[GitHub Releases](https://github.com/xero711/SherScreenPro/releases/tag/v1.0.7) から入手できます。両方のPCを同じ版に更新してください。ポータブルZIPはファイルをすべて展開してから SherScreenPro.exe を開きます。配布バイナリは未署名です。
 
 ## 接続
 

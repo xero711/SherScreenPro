@@ -13,8 +13,8 @@ struct Version {
     std::array<unsigned,3> numbers{};
     auto operator<=>(const Version&) const=default;
 };
-inline constexpr Version current{{1,0,6}};
-inline constexpr wchar_t current_label[]=L"1.0.6";
+inline constexpr Version current{{1,0,7}};
+inline constexpr wchar_t current_label[]=L"1.0.7";
 using Digest=std::array<unsigned char,32>;
 struct Asset { std::uint64_t size{}; Digest sha{}; };
 struct Release { Version version; std::wstring label; Asset setup,zip; };

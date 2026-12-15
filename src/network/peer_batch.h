@@ -3,6 +3,12 @@
 #include <deque>
 
 namespace sher::net::detail {
+// Only one sample may enter libdatachannel while its per-lane backlog
+// is observable. Leave the next point in the replaceable application slot.
+// An unavailable buffered-amount query returns SIZE_MAX and fails closed.
+inline constexpr bool position_writable(size_t queued,size_t size) noexcept {
+    return queued==0 && size>0 && size<=256;
+}
 using Inbox=std::array<std::deque<Message>,lanes>;
 inline constexpr std::array inbox_priority{Lane::Session,Lane::Input,Lane::Position,Lane::Health,Lane::Ink,Lane::Audio,Lane::Video};
 static_assert(inbox_priority.size()==lanes);

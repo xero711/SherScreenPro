@@ -387,6 +387,7 @@ bool Peer::send(Lane lane,std::span<const uint8_t> data){
     const size_t limit=lane==Lane::Video?3*1024*1024:lossy?16*1024:512*1024;
     const size_t waiting=buffered(lane);
     if(waiting>limit)return false;
+    if(lane==Lane::Position&&!detail::position_writable(waiting,data.size()))return false;
     // No retransmission of old samples. At most four 5 ms chunks unsent.
     if(lane==Lane::Audio&&(data.size()>1024||waiting>4096-data.size()))return false;
     int r=rtcSendMessage(dc,reinterpret_cast<const char*>(data.data()),int(data.size()));

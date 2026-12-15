@@ -33,7 +33,9 @@ public:
         fresh_ = false;
         episode_ = {};drain_t_ = idle_t_ = probe_t_ = 0;probe_q_ = -1;probe_n_ = 0;force_drain_ = false;rebases_ = 0;
         mark_t_ = mark_bytes_ = capacity_t_ = sent_ms_ = late_sent_ = 0;mark_rtt_ = capacity_ = spike_q_ = late_q_ = 0;calm_bitrate_ = 0;cap_last_ = 0;cap_streak_ = false;
+        // A new grant/profile must not inherit a partial measurement window.
         drain_blocked_until_ = 0;buffered_sum_ = 0;buffered_n_ = 0;
+        acc_ = {};eval_ms_ = 1000;
     }
     unsigned bitrate() const noexcept { return bitrate_; }
     bool holding() const noexcept { return holding_; }

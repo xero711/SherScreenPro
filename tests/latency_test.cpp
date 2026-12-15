@@ -220,6 +220,19 @@ int main(){
         CHECK(dip.p95<150&&dip.final_bps>=8e6&&dip.rebases==0);
         CHECK(dip.recover_s>=0&&dip.recover_s<4);
 
+        // A profile switch midway through a lossy window must not instantly
+        // cut the new profile on the first evaluation (system uptime > 1 s).
+        LatencyControl switched;
+        switched.reset(8'000'000,8'000'000);
+        switched.update(10'000,{});
+        switched.update(10'010,{.received=16,.lost=4,.sent=16,.held=3,.bytes=50'000});
+        switched.reset(12'000'000,20'000'000,120);
+        CHECK(!switched.update(10'020,{})&&switched.bitrate()==12'000'000);
+        switched.update(11'020,{.received=16,.lost=4,.sent=16,.held=3,.bytes=50'000});
+        CHECK(switched.bitrate()==9'600'000); // current loss must still be acted on
+        switched.reset(8'000'000,8'000'000);
+        CHECK(!switched.update(1'000'000,{})&&switched.bitrate()==8'000'000);
+
         std::printf("PASS: %u latency-control checks\n",checks);
         return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}

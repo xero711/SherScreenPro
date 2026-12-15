@@ -10,6 +10,72 @@ int main(){
         if(!good){std::cerr<<"input lease failure after "<<checked<<" checks\n";std::exit(1);}
         ++checked;
     };
+    // Virtual 1 kHz pointer, healthy network: 250 Hz maximum with the
+    // final point flushed once movement stops. This is not measured RTT.
+    {
+        using Queue=sher::LatestMotion<unsigned>;
+        using R=sher::MotionResult;
+        constexpr uint64_t start=1'000'000;
+        Queue q;
+        unsigned sent{},last{},attempts{};
+        auto send=[&](unsigned value,uint64_t arrival){
+            expect(arrival==start+value*1000ULL);
+            expect(!sent||value>last);
+            ++sent;last=value;return R::Sent;
+        };
+        for(unsigned i=0;i<1000;++i){
+            const auto now=start+i*1000ULL;
+            q.offer(i,now);
+            q.flush(now,false,send);
+            expect(last==i-i%4);
+        }
+        expect(sent==250 && last==996 && q.pending());
+        q.flush(start+1'000'000,false,send);
+        expect(sent==251 && last==999 && !q.pending());
+        q.reset();sent=last=0;
+        auto busy=[&](unsigned,uint64_t){++attempts;return R::Busy;};
+        for(unsigned i=0;i<1000;++i){
+            const auto now=start+i*1000ULL;
+            q.offer(i,now);
+            q.flush(now,false,busy);
+            q.flush(now+400,false,busy);
+            q.flush(now+999,false,busy);
+            expect(q.pending()&&attempts==i+1);
+        }
+        q.flush(start+1'000'000,false,send);
+        expect(sent==1 && last==999 && !q.pending());
+        // Short congestion: the last point may be retried even when no
+        // new mouse messages arrive. Every attempt retains the first stamp.
+        for(unsigned age=1;age<=45;++age) {
+            q.reset();sent=last=0;
+            q.offer(0,start);
+            q.flush(start,false,busy);
+            for(unsigned ms=1;ms<age;++ms)q.flush(start+ms*1000ULL,false,busy);
+            q.flush(start+age*1000ULL,false,send);
+            expect(sent==unsigned(age<=32) && !q.pending());
+        }
+        expect(!Queue::fresh(0,0) && !Queue::fresh(start+1,start));
+        expect(Queue::fresh(start,start+32'000) && !Queue::fresh(start,start+32'001));
+        // A click/wheel/release clears the retry. Keyboard forces at most
+        // one immediate pre-barrier attempt, not a retry after the action.
+        for(unsigned cause=0;cause<4;++cause){
+            q.reset();sent=last=0;
+            q.offer(7,start+7000);
+            q.flush(start+7000,false,busy);
+            expect(q.pending());
+            if(cause==0)q.clear();
+            if(cause==1)q.flush(start+7001,true,busy);
+            if(cause==2)q.reset();
+            if(cause==3)q.flush(start+8000,false,[&](unsigned,uint64_t){q.clear();return R::Drop;});
+            expect(!q.pending());
+            q.flush(start+9000,false,send);
+            expect(sent==0);
+        }
+        q.reset();sent=last=0;
+        q.offer(2,start+2000);q.flush(start+2000,false,send);
+        q.offer(3,start+3000);q.flush(start+3000,true,send);
+        expect(sent==2 && last==3 && !q.pending());
+    }
     lease.issued(2'000'000);
     expect(!lease.allows(2'000'000,2'010'000,2'015'000,true));
     lease.observed(2'000'001,2'010'000,2'015'000);

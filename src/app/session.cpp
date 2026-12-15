@@ -57,7 +57,7 @@ struct Engine::Impl::Link {
     // Video bytes handed to the transport, and that count at each recent ping
     // (by its stamp), so a Pong also says how much went out meanwhile.
     uint64_t videoBytes{},windowBytes{},routeLost{};
-    bool skipToKey{};
+    bool skipToKey{}, feedbackBaselinePending{};
     std::array<std::pair<uint64_t,uint64_t>,64> pingMarks{};
     size_t pingMark{};
     bool running{},granted{},acked{},done{},peer120{};
@@ -112,10 +112,8 @@ struct Engine::Impl::Link {
     void stop_input();
     void apply_rate();
     void flush_motion(bool force);
-    void send_now(const InputEvent& e);
-    InputEvent pendingMove{};
-    bool hasPendingMove{};
-    uint64_t lastMoveSent{},pendingMoveAt{};
+    bool send_now(const InputEvent& e);
+    LatestMotion<InputEvent> motionOut;
     struct WaitingMotion { InputEvent event; uint64_t seq, barrier, echo, arrival; };
     std::optional<WaitingMotion> waitingMotion;
     std::vector<net::Message> inputBatch;
@@ -158,6 +156,8 @@ struct Engine::Impl::Link {
         const auto policy=video_policy(dims.w,dims.h,quality,transport->video_wan(),transport->video_relay());
         bitrate=policy.start_bps;maxRate=policy.max_bps;
         latency.reset(bitrate,maxRate,quality.fps);
+        windowBytes=videoBytes;
+        remoteAcks=remoteReceived;remoteDrops=remoteLoss;
         if(host)transport->set_low_threshold(Lane::Video,latency.resume_bytes());
         VideoScope v{session,monitor,epoch,target,quality,dims,host,app.fixture,bitrate};
         media=std::make_unique<Pipeline>(v,*stats,app.gate,[p=transport]{p->notify();});
@@ -212,10 +212,13 @@ void Engine::Impl::Link::grant(const Monitor& selected,Permissions requested,Qua
     rights=requested;quality=q;
     dims=media::scale_to({UINT(target.bounds.right-target.bounds.left),UINT(target.bounds.bottom-target.bounds.top)},q.height);
     if(!granted)deadline=millis()+60*60*1000;
+    // Remote frame counters are connection-wide. The first new-grant
+    // report can include final, previously unreported old-grant frames.
+    feedbackBaselinePending=granted;
     granted=true;acked=false;
     recovery.scope(session,monitor);
     inputLease.reset();pingMarks={};grantAckedAt=0;lastAck=millis();
-    waitingMotion.reset();hasPendingMove=false;lastMoveSent=0;
+    waitingMotion.reset();motionOut.reset();
     lastMove=lastAction=lastInk=sentInk=sentInput=barrier=frameNo=0;
     lastPingStamp=0;lastDropKey=0;
     publish(State::Sharing,true,decoderFallback);
@@ -247,7 +250,7 @@ bool Engine::Impl::Link::check_display(uint64_t queued){
     if(host||!granted||!control(rights)||!current())return false;
     const auto active=media&&!routeLost?media->display_interval(micros()):0;
     if(displayInterlock.observe(active)){
-        hasPendingMove=false;
+        motionOut.clear();
         // Runs on the transport thread even when UI Present or message
         // dispatch is wedged. A release never requires fresh video.
         // During route loss the recovery path sends this instead.
@@ -267,13 +270,13 @@ void Engine::Impl::Link::send_input(const InputEvent& e,uint64_t arrival){
         // A 1000 Hz mouse would send 1000 tiny messages per second (each one a
         // WebSocket frame on the relay): send at most one move per 4 ms (250 Hz,
         // still faster than the video cadence), always the newest position.
-        pendingMove=e;pendingMoveAt=arrival;hasPendingMove=true;
+        motionOut.offer(e,arrival);
         flush_motion(false);
         return;
     }
     const bool pointer=e.op!=InputOp::KeyDown&&e.op!=InputOp::KeyUp&&e.op!=InputOp::Text&&e.op!=InputOp::Release;
-    if(pointer)hasPendingMove=false;   // a click or wheel carries its own position; never move back after it
-    else if(e.op==InputOp::Release)hasPendingMove=false;
+    if(pointer)motionOut.clear();   // a click or wheel carries its own position; never move back after it
+    else if(e.op==InputOp::Release)motionOut.clear();
     else {
         flush_motion(true);            // keys: the pointer should be where the user left it
         if(!check_display(arrival))return;  // the flush itself can observe a pause
@@ -281,21 +284,20 @@ void Engine::Impl::Link::send_input(const InputEvent& e,uint64_t arrival){
     send_now(e);
 }
 void Engine::Impl::Link::flush_motion(bool force){
-    if(!hasPendingMove)return;
-    const auto t=micros();
-    if(!force&&lastMoveSent&&t-lastMoveSent<4000)return;
-    hasPendingMove=false;
-    if(routeLost||!InputLease::current(pendingMoveAt,t,InputLease::max_event_age)||!check_display(pendingMoveAt))return;
-    lastMoveSent=t;
-    if(host||!granted||!rights.mouse||!current()||pendingMove.session!=session||pendingMove.monitor!=monitor)return;
-    send_now(pendingMove);
+    motionOut.flush(micros(),force,[&](const InputEvent& point,uint64_t arrival){
+        if(routeLost||!check_display(arrival)||host||!granted||!rights.mouse||
+           !current()||point.session!=session||point.monitor!=monitor)return MotionResult::Drop;
+        return send_now(point)?MotionResult::Sent:MotionResult::Busy;
+    });
 }
-void Engine::Impl::Link::send_now(const InputEvent& e){
-    auto kind=e.op==InputOp::Move?Kind::Motion:Kind::Action;
-    auto seq=++sentInput;
+bool Engine::Impl::Link::send_now(const InputEvent& e){
+    const auto kind=e.op==InputOp::Move?Kind::Motion:Kind::Action;
+    const auto seq=sentInput+1;
     Writer w({kind,session,monitor,seq});w.put_input(e,lastPingStamp,barrier);
+    if(!emit(w,wire::lane(kind)))return false;
+    sentInput=seq;
     if(kind==Kind::Action)barrier=seq;
-    emit(w,wire::lane(kind));
+    return true;
 }
 void Engine::Impl::Link::receive_input(Reader& r,Header h,uint64_t arrival){
     if(!host||!control(rights)||!current()){guard.release();return;}
@@ -307,7 +309,7 @@ void Engine::Impl::Link::receive_input(Reader& r,Header h,uint64_t arrival){
                (e.op==InputOp::Release||DisplayLease::recent(lastSourceImage,micros()));
     };
     if(motion){
-        if(!rights.mouse||h.seq<=lastMove||h.seq<=lastAction||priorAction<lastAction||priorAction>=h.seq||
+        if(!rights.mouse||!LatestMotion<InputEvent>::fresh(arrival,micros())||h.seq<=lastMove||h.seq<=lastAction||priorAction<lastAction||priorAction>=h.seq||
            !events.spend()||!permitted(echo,arrival))return;
         if(priorAction>lastAction){
             // Unordered positions can overtake their preceding reliable click
@@ -333,7 +335,7 @@ void Engine::Impl::Link::receive_input(Reader& r,Header h,uint64_t arrival){
     if(waitingMotion&&waitingMotion->barrier<=lastAction){
         const auto next=std::exchange(waitingMotion,{});
         if(next->barrier==lastAction&&next->seq>lastAction&&next->seq>lastMove&&
-           InputLease::current(next->arrival,micros(),32'000)&&permitted(next->echo,next->arrival)){
+           LatestMotion<InputEvent>::fresh(next->arrival,micros())&&permitted(next->echo,next->arrival)){
             lastMove=next->seq;
             (void)guard.deliver(next->event);
         }
@@ -457,7 +459,13 @@ void Engine::Impl::Link::health(Reader& r,Header h,uint64_t arrival){
     lastHealth=h.seq;
     std::lock_guard g(stats->lock);auto& v=stats->values;
     if(host){
-        if(frames<=10000000&&loss<=10000000){remoteReceived=frames;remoteLoss=loss;}
+        if(frames<=10000000&&loss<=10000000){
+            remoteReceived=frames;remoteLoss=loss;
+            if(feedbackBaselinePending){
+                remoteAcks=frames;remoteDrops=loss;
+                feedbackBaselinePending=false;
+            }
+        }
         v.receive_fps=rf;v.render_fps=df;v.decode_ms=dm;v.render_ms=rm;v.jitter_ms=jitter;
         if(remoteReceived+remoteLoss)v.loss_percent=100.*double(remoteLoss)/double(remoteReceived+remoteLoss);
     }else {
@@ -485,7 +493,7 @@ void Engine::Impl::Link::receive(net::Message& message){
                                p.view&&!p.ink&&!control(p)&&!p.clipboard&&!p.audio;
             session=h.session;monitor=h.monitor;rights=p;quality=q;dims=shape;
             recovery.scope(session,monitor);
-            inputLease.reset();pingMarks={};hasPendingMove=false;lastMoveSent=0;displayInterlock={};
+            inputLease.reset();pingMarks={};motionOut.reset();displayInterlock={};
             if(!granted)deadline=millis()+60*60*1000;
             granted=acked=true;assemble={};lastInk=sentInk=lastAction=lastMove=sentInput=barrier=frameBase=lastFrameTime=0;
             lastPingStamp=0;frameBase=videoLost;
@@ -621,7 +629,7 @@ void Engine::Impl::Link::service_media(){
             send_input(release,micros());
         }
         sound.reset();
-        rights=VideoRecovery::safe_rights();hasPendingMove=false;waitingMotion.reset();
+        rights=VideoRecovery::safe_rights();motionOut.clear();waitingMotion.reset();
         assemble={};publish(State::Viewing);lastPing=0;
         return;
     }
@@ -718,7 +726,7 @@ void Engine::Impl::Link::execute(){
                     release.session=session;release.monitor=monitor;
                     send_input(release,now);
                 }
-            }else if(!routeLost){routeLost=now;inputLease.reset();waitingMotion.reset();hasPendingMove=false;guard.release();}
+            }else if(!routeLost){routeLost=now;inputLease.reset();waitingMotion.reset();motionOut.clear();guard.release();}
             demand(!routeLost||now<routeLost||now-routeLost<routeGrace(),"ICE direct route lost");
             // ICE can nominate a TURN candidate later. Bring an active high-FPS
             // stream back to the relay cap without extending input privileges.
@@ -803,7 +811,7 @@ void Engine::Impl::Link::execute(){
             flush_motion(false);
         }
         {std::lock_guard g(stats->lock);stats->sample();}
-        if(!inputCommandsPending)transport->wait(hasPendingMove?1:(granted?3:20));
+        if(!inputCommandsPending)transport->wait(motionOut.pending()?1:(granted?3:20));
     }
     guard.revoke();sound.reset();media.reset();
     if(!done&&!transport->failed()){
@@ -837,4 +845,3 @@ void Engine::Impl::serve(Begin& b,std::stop_token token) {
     link.execute();
 }
 }
-
