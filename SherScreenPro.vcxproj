@@ -58,6 +58,13 @@
     <None Include="docs\VISUAL_STUDIO.md" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\audio\audio.cpp" />
+    <ClInclude Include="src\audio\audio.h" />
+    <ClInclude Include="src\audio\device_io.h" />
+    <ClInclude Include="src\audio\pcm.h" />
+    <ClInclude Include="src\app\audio_stream.h" />
+    <ClInclude Include="src\signaling\broker_lan.h" />
+    <ClCompile Include="src\signaling\broker_lan.cpp" />
     <ClInclude Include="src\annotation\drafts.h" />
     <ClInclude Include="src\annotation\flow.h" />
     <ClCompile Include="src\annotation\model.cpp" />

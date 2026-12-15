@@ -12,16 +12,16 @@
 namespace sher::ui {
 
 enum class Command {
-    None, Home, Settings, Theme, Language, Turn, ChooseInternet, ChooseLan, Match,
+    None, Home, Settings, Theme, Language,
     Listen, Join, CopyCode, Stop, Monitor, Preview, Quality, Size, Rate, Mode,
     Help, History, Device0, Device1, Device2, Device3, Device4,
-    Approve, Deny, PermitInk, PermitMouse, PermitKeys, PermitClip, Apply, Revoke,
+    Approve, Deny, PermitInk, PermitMouse, PermitKeys, PermitClip, PermitAudio, MuteAudio, Apply, Revoke,
     View, Tool, Draw, Style, Undo, Redo, Clear, Control, Clip, Stats, Full, Collapse,
     Confirm, Cancel, Type, Dismiss, AcceptClip, CaptureVisibility
 };
 enum class Page { Home, Settings, Help, History };
 enum class Mode { View, Draw, Control };
-enum class Dialog { None, Text, Type, Turn, Switch, Quality, Clear, SendClip, ReceiveClip, Control, ControlHelp };
+enum class Dialog { None, Text, Type, Switch, Quality, Clear, SendClip, ReceiveClip, Control, ControlHelp };
 enum class Variant { Normal, Primary, Danger, Soft, Ghost, Outline, Selected, Active };
 
 struct Action {
@@ -55,11 +55,9 @@ struct Config {
     int theme{};
     bool en{};
     Quality quality{};
-    std::wstring turn_url;
     bool persistent{true}; // The offline fixture must not touch real UI settings.
     void load();
     void save() const;
-    bool save_turn(std::wstring_view raw);
     bool dark() const noexcept;
 };
 struct Tool {
@@ -101,12 +99,11 @@ class Shell {
     uint64_t selected_{}, switch_id_{}, last_stats_{}, last_hud_{}, last_notice_{}, last_hover_{},
              monitor_generation_{}, req_session_{}, stroke_serial_{}, pending_since_{};
     unsigned interval_{};
-    uint64_t comparison_since_{};
     bool hot_{}, session_watch_{}, preview_{}, restricted_{}, overlay_ok_{}, hud_ok_{}, destroying_{}, stopping_{},
          fullscreen_{}, draining_{}, collapsed_{}, stats_{}, switching_{}, in_tick_{},
-         ime_{}, composing_{}, approval_sent_{}, internet_{true};
+         ime_{}, composing_{}, approval_sent_{};
     bool internet_code_available_{};
-    bool last_host_{}, last_internet_{true}; // Keep intent only, never a used code.
+    bool last_host_{}; // Keep intent only, never a used code.
     int hud_errors_{};
     WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};
     DWORD old_style_{};
@@ -114,7 +111,7 @@ class Shell {
     Dialog dialog_{Dialog::None};
     Mode mode_{Mode::View};
     std::wstring notice_,incoming_clip_,code_echo_;
-    Permissions grants_{true,false,false,false,false};
+    Permissions grants_{true,false,false,false,false,false};
     std::shared_ptr<const Frame> presented_;
     ink::Board board_;
     ink::Drafts drafts_;
@@ -158,18 +155,16 @@ class Shell {
     void repaint();
     bool request_code_ready() const noexcept;
     bool current_request_code() const;
-    bool code_mode_available() const noexcept {return !internet_ || internet_code_available_;}
     bool accepting_code() const noexcept {
         return (snap_.state==State::Idle || snap_.state==State::Error) && page_==Page::Home &&
-               dialog_==Dialog::None && !draining_ && capture_scope_ok() && code_mode_available();
+               dialog_==Dialog::None && !draining_ && capture_scope_ok() && internet_code_available_;
     }
     void paste_request_code();
     void invalid_request_code();
     static bool valid_request_code(std::wstring_view code) noexcept;
-    size_t comparison_groups() const noexcept;
-    bool can_match() const;
+    bool can_approve() const noexcept;
     bool show_connection_error() const noexcept {
-        return snap_.state==State::Error && last_internet_==internet_ && !snap_.message.empty() && !preview_;
+        return snap_.state==State::Error && !snap_.message.empty() && !preview_;
     }
     std::wstring route_label(std::wstring_view route) const;
     std::wstring connection_error() const;
@@ -238,7 +233,6 @@ class Shell {
     void settings(Canvas&,Surface&,Rect);
     void devices(Canvas&,Surface&,Rect);
     void consent(Canvas&,Surface&,Rect);
-    void pairing(Canvas&,Surface&,Rect);
     void dialog_view(Canvas&,Surface&);
     void toolbar(Canvas&,Surface&);
     void watch(Canvas&,Surface&);

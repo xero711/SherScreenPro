@@ -35,13 +35,14 @@ bool Shell::valid_request_code(std::wstring_view code) noexcept {
     return net::lan::digits(code); // Exactly four ASCII digits, including leading zeroes.
 }
 bool Shell::request_code_ready() const noexcept {
-    return !draining_ && snap_.state==State::Listening && snap_.remaining_seconds>0 &&
+    return !draining_ && snap_.host && snap_.wan_ready && internet_code_available_ &&
+           snap_.state==State::Listening && snap_.remaining_seconds>0 &&
            valid_request_code(snap_.code);
 }
 bool Shell::current_request_code() const {
     if(!request_code_ready())return false;
     const auto fresh=engine_.snapshot();
-    return fresh.state==State::Listening && fresh.remaining_seconds>0 &&
+    return fresh.host && fresh.state==State::Listening && fresh.remaining_seconds>0 &&
         fresh.session==snap_.session && fresh.wan_ready==snap_.wan_ready && fresh.code==snap_.code;
 }
 void Shell::invalid_request_code() {
@@ -52,9 +53,8 @@ void Shell::paste_request_code() {
     if(!accepting_code())return;
     // Check the complete clipboard value before EDIT can drop a newline or
     // truncate trailing characters. Never append to or reuse a stale code.
-    const bool internet=internet_;
     const auto text=code_clipboard_.read(main_.hwnd);
-    if(!accepting_code() || internet!=internet_)return;
+    if(!accepting_code())return;
     if(!valid_request_code(text)) {
         SetWindowTextW(code_,L"");
         invalid_request_code();
@@ -63,23 +63,12 @@ void Shell::paste_request_code() {
     SetWindowTextW(code_,text.c_str());
     SendMessageW(code_,EM_SETSEL,4,4); // Pasting never sends a request.
 }
-size_t Shell::comparison_groups() const noexcept {
-    // Display and confirm exactly the same complete fingerprint. Reject a truncated tail,
-    // unexpected separator, embedded control or unrecognised format instead of drawing a prefix.
-    const std::wstring_view value=snap_.comparison;
-    if(value.size()==19 && snap_.peer.starts_with(L"Internet / "))return 0;
-    if(value.size()!=19 && value.size()!=39)return 0;
-    for(size_t i=0;i<value.size();++i) {
-        const auto ch=value[i];
-        if(i%5==4) {
-            if(ch!=L'-')return 0;
-        } else if(!(ch>=L'0' && ch<=L'9') && !(ch>=L'A' && ch<=L'F'))return 0;
-    }
-    return (value.size()+1)/5;
-}
-bool Shell::can_match() const {
-    return verifying() && !draining_ && !snap_.matched && snap_.remaining_seconds>0 &&
-        comparison_groups()!=0 && GetTickCount64()-comparison_since_>=900;
+bool Shell::can_approve() const noexcept {
+    // A request may replace another in one UI tick. A click must never grant
+    // a different session, even if the displayed route happens to be the same.
+    return pending() && !approval_sent_ && !draining_ && !switching_ && selected_ &&
+        snap_.host && snap_.session && req_session_==snap_.session &&
+        snap_.remaining_seconds>0 && GetTickCount64()-pending_since_>=800;
 }
 std::wstring Shell::connection_error() const {
     // Engine errors are fixed, local strings in "Japanese / English" order.
@@ -119,7 +108,7 @@ std::wstring Shell::state_name() const {
         case ConnectPhase::Authenticating:return str(tr(L"安全性を確認中",L"Securing link"));
         default:return str(tr(L"接続中",L"Connecting"));
         }
-    case State::Verifying:return str(tr(L"番号を確認中",L"Verify"));
+    case State::Verifying:return str(tr(L"接続できません",L"Incompatible"));
     case State::Pending:return str(tr(L"承認待ち",L"Review request"));
     case State::Waiting:return str(tr(L"承認待ち",L"Waiting for host"));
     case State::Sharing:return str(tr(L"画面共有中",L"Sharing"));
@@ -182,12 +171,11 @@ void Shell::dialog(Dialog d) {
         SetForegroundWindow(main_.hwnd);
     }
     dialog_=d;main_.actions.clear();main_.focus=Command::None;main_.keyboard=false;
-    SetWindowTextW(entry_,d==Dialog::Turn?config_.turn_url.c_str():L"");
-    SendMessageW(entry_,EM_SETLIMITTEXT,d==Dialog::Type?64:d==Dialog::Turn?960:512,0);
+    SetWindowTextW(entry_,L"");
+    SendMessageW(entry_,EM_SETLIMITTEXT,d==Dialog::Type?64:512,0);
     update_edits();repaint();
-    if(d==Dialog::Text || d==Dialog::Type || d==Dialog::Turn) {
+    if(d==Dialog::Text || d==Dialog::Type) {
         UpdateWindow(main_.hwnd);SetFocus(entry_);
-        if(d==Dialog::Turn) SendMessageW(entry_,EM_SETSEL,0,-1);
     }else SetFocus(main_.hwnd);
 }
 void Shell::invoke_clip(bool receive) {
@@ -197,20 +185,6 @@ void Shell::invoke_clip(bool receive) {
 }
 void Shell::confirm() {
     if(draining_ || dialog_==Dialog::None)return;
-    if(dialog_==Dialog::Turn) {
-        const auto text=input_text(entry_);
-        if(!config_.save_turn(text)) {
-            notify(tr(L"turn: または turns: 形式で入力してください（空欄で解除）",
-                      L"Enter turn: or turns: URL (leave empty to clear)."));
-            SetFocus(entry_);
-            return;
-        }
-        dialog(Dialog::None);
-        notify(config_.turn_url.empty()
-            ? tr(L"TURN リレー設定を解除しました",L"TURN relay cleared.")
-            : tr(L"TURN リレーを保存しました",L"TURN relay saved."));
-        return;
-    }
     if(!live())return;
     const auto which=dialog_;
     const auto text=(which==Dialog::Text || which==Dialog::Type)?input_text(entry_):L"";
@@ -239,7 +213,7 @@ void Shell::confirm() {
             set_mode(Mode::View);
             switching_=true;monitor_generation_=GetTickCount64();
             board_.clear();ShowWindow(overlay_,SW_HIDE);layer_.release();
-            incoming_clip_.clear();grants_.mouse=false;grants_.keyboard=false;grants_.clipboard=false;
+            incoming_clip_.clear();grants_.mouse=false;grants_.keyboard=false;grants_.clipboard=false;grants_.audio=false;
             // Keep the indicator over the old display until the engine changes generation.
             engine_.switch_monitor(switch_id_);
         }break;
@@ -728,19 +702,6 @@ void Shell::command(Command cmd,Surface& s) {
     case Command::Help:case Command::History:
         if(idle)next_page(cmd==Command::Help?Page::Help:Page::History);
         break;
-    case Command::Turn:
-        if(idle)dialog(Dialog::Turn);
-        break;
-    case Command::ChooseInternet:case Command::ChooseLan:
-        if(idle && page_==Page::Home) {
-            close_menu();
-            const bool internet=cmd==Command::ChooseInternet;
-            if(internet)internet_code_available_=engine_.internet_code_available();
-            // A local code must not be submitted to a different discovery service.
-            if(internet_!=internet || (internet && !internet_code_available_))SetWindowTextW(code_,L"");
-            internet_=internet;notice_.clear();update_edits();main_.invalidate();
-        }
-        break;
     case Command::Device0:case Command::Device1:case Command::Device2:
     case Command::Device3:case Command::Device4: {
         const auto n=static_cast<size_t>(cmd)-static_cast<size_t>(Command::Device0);
@@ -750,17 +711,6 @@ void Shell::command(Command cmd,Surface& s) {
         if(accepting_code()) {
             SetFocus(code_);
             notify(tr(L"相手から新しいリクエストコードを受け取ってください",L"Ask the host for a new request code."));
-        }
-        break;
-    }
-    case Command::Match:{
-        if(!can_match())break;
-        auto fresh=engine_.snapshot();
-        if(fresh.state==State::Verifying&&fresh.comparison==snap_.comparison&&fresh.peer==snap_.peer&&
-           fresh.host==snap_.host && fresh.session==snap_.session && fresh.monitor==snap_.monitor &&
-           !fresh.matched && fresh.remaining_seconds>0){
-            engine_.confirm_match(snap_.comparison);
-            main_.focus=Command::None;main_.press=Command::None;
         }
         break;
     }
@@ -779,16 +729,16 @@ void Shell::command(Command cmd,Surface& s) {
                 disconnect_hotkey(false);break;
             }
             SetWindowTextW(code_,L"");
-            last_host_=true;last_internet_=internet_;
-            engine_.listen(internet_);
+            last_host_=true;
+            engine_.listen(true); // Same authenticated code service for LAN and Internet.
         }break;
     case Command::Join:
         if(accepting_code()) {
             const auto code=input_text(code_);
             if(!valid_request_code(code)) {invalid_request_code();break;}
             if(preview_){preview_=false;engine_.preview(0);main_.paint.clear_video();}
-            last_host_=false;last_internet_=internet_;
-            engine_.connect(code,internet_);SetWindowTextW(code_,L"");
+            last_host_=false;
+            engine_.connect(code,true);SetWindowTextW(code_,L"");
         }break;
     case Command::CopyCode:
         if(state==State::Listening) {
@@ -810,13 +760,28 @@ void Shell::command(Command cmd,Surface& s) {
     case Command::PermitClip:
         if(pending() || host())grants_.clipboard=!grants_.clipboard;
         break;
+    case Command::PermitAudio:
+        if(s.hwnd==main_.hwnd && snap_.host && !approval_sent_ && !switching_ &&
+           (host() || (pending() && snap_.remaining_seconds>0)))
+            grants_.audio=!grants_.audio; // Staged only. Never start audio on a toggle.
+        break;
+    case Command::MuteAudio:
+        if(s.hwnd==main_.hwnd && viewer() && !snap_.host && !switching_ &&
+           snap_.permissions.view && snap_.permissions.audio && snap_.session && snap_.monitor) {
+            const auto current=engine_.snapshot();
+            if(current.state==State::Viewing && !current.host && current.session==snap_.session &&
+               current.monitor==snap_.monitor && current.permissions.view && current.permissions.audio &&
+               current.audio_muted==snap_.audio_muted)
+                engine_.set_audio_muted(!current.audio_muted);
+        }
+        break;
     case Command::Approve:case Command::Apply: {
-        if((cmd==Command::Approve && !pending()) || (cmd==Command::Apply && !host()))break;
-        if(approval_sent_ || !selected_ || switching_ ||
-           (pending() && (snap_.remaining_seconds<=0 || GetTickCount64()-pending_since_<800)))break;
+        if(s.hwnd!=main_.hwnd || !snap_.host || !snap_.session ||
+           (cmd==Command::Approve ? !can_approve() : !host() || !selected_ || switching_ || approval_sent_))break;
         const auto current=engine_.snapshot();
-        if(current.state!=state || current.peer!=snap_.peer || current.session!=snap_.session ||
-           current.monitor!=snap_.monitor || (pending() && current.remaining_seconds<=0)) {tick();break;}
+        if(current.state!=state || !current.host || current.peer!=snap_.peer || current.session!=snap_.session ||
+           current.monitor!=snap_.monitor || current.permissions.audio!=snap_.permissions.audio ||
+           (pending() && current.remaining_seconds<=0)) {tick();break;}
         grants_.view=true;
         if(!hot_ || !session_watch_){grants_.keyboard=false;grants_.mouse=false;}
         if(cmd==Command::Approve && pending() && req_session_==current.session) {
@@ -842,7 +807,11 @@ void Shell::command(Command cmd,Surface& s) {
         }
         break;
     }
-    case Command::Deny:if(pending() && !approval_sent_) {engine_.deny();reset_grants();}break;
+    case Command::Deny:
+        if(pending() && !approval_sent_) {
+            draining_=true;reset_grants();engine_.deny();tick();
+        }
+        break;
     case Command::Revoke:if(host())revoke();break;
     case Command::View:set_mode(Mode::View);break;
     case Command::Draw:set_mode(mode_==Mode::Draw?Mode::View:Mode::Draw);break;

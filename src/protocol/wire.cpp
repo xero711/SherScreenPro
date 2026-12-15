@@ -25,7 +25,7 @@ bool valid(const InputEvent& e){
 Header Reader::header(Lane l){
     demand(data.size()>=header_size&&data.size()<=net::message_limit&&take<uint32_t>()==signature,"invalid packet header");
     auto k=take<Kind>();
-    demand(k>=Kind::Grant&&k<=Kind::Slice&&lane(k)==l&&take<uint8_t>()==1&&take<uint16_t>()==0,"unexpected packet lane");
+    demand(k>=Kind::Grant&&k<=Kind::Audio&&lane(k)==l&&take<uint8_t>()==protocol_version&&take<uint16_t>()==0,"unexpected packet lane");
     Header h{k,take<uint64_t>(),take<uint64_t>(),take<uint64_t>()};
     demand(h.seq!=0,"zero sequence");return h;
 }
@@ -48,15 +48,26 @@ Quality Reader::quality(){
     Quality q{int(take<uint16_t>()),int(take<uint8_t>()),take<VideoMode>()};demand(valid(q),"invalid quality");return q;
 }
 void Writer::put_grant(Permissions p,Quality q,Dims d){
-    put(uint8_t((p.view?1:0)|(p.ink?2:0)|(p.mouse?4:0)|(p.keyboard?8:0)|(p.clipboard?16:0)));
+    put(uint8_t((p.view?1:0)|(p.ink?2:0)|(p.mouse?4:0)|(p.keyboard?8:0)|(p.clipboard?16:0)|(p.audio?32:0)));
     put_quality(q);put(uint16_t(d.w));put(uint16_t(d.h));
 }
 void Reader::grant(Permissions& p,Quality& q,Dims& d){
-    auto mask=take<uint8_t>();demand(mask<32&&(mask&1),"invalid permission flags");
+    auto mask=take<uint8_t>();demand(mask<64&&(mask&1),"invalid permission flags");
     auto qualityValue=quality();Dims shape{take<uint16_t>(),take<uint16_t>()};
     demand(shape.w>=16&&shape.h>=16&&shape.w<=2560&&shape.h<=1440&&!(shape.w%2)&&!(shape.h%2),"invalid frame size");end();
-    p={true,bool(mask&2),bool(mask&4),bool(mask&8),bool(mask&16)};
+    p={true,bool(mask&2),bool(mask&4),bool(mask&8),bool(mask&16),bool(mask&32)};
     q=qualityValue;d=shape;
+}
+void Writer::put_sound(const audio::Chunk& chunk){
+    const auto* first=reinterpret_cast<const uint8_t*>(chunk.data());
+    data.insert(data.end(),first,first+audio::kChunkBytes);
+}
+audio::Chunk Reader::sound(){
+    demand(data.size()==audio::kChunkBytes,"invalid audio packet size");
+    audio::Chunk chunk{};
+    memcpy(chunk.data(),data.data(),audio::kChunkBytes);
+    data=data.subspan(audio::kChunkBytes);
+    return chunk;
 }
 void Writer::put_ink(const InkEvent& e){
     demand(valid(e),"invalid drawing");

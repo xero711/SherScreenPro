@@ -34,7 +34,7 @@ if ($Preview) {
 # Broker integration needs Node 24+ and the reviewed fixture. A preview can
 # exercise the pure policy alone. Full runs count a missing integration as blocked.
 $fixture=Join-Path $checkout 'broker/test/native-retry.mjs'
-if (!$Preview) { $cases['broker_retry_loopback']='node' }
+if (!$Preview) { $cases['broker_retry_loopback']='node'; $cases['broker_pairing_loopback']='node' }
 $gateLock=[Threading.Mutex]::new($false,'Local\SherScreenPro-ReleaseGate')
 $held=$false
 try {
@@ -43,7 +43,7 @@ try {
     $argsList=@('--test-dir',$work,'-C',$Config)
     if ($Preview) {
         $argsList+=@('-R',('^(' + ($cases.Keys -join '|') + ')$'))
-        $excluded+='broker_retry_loopback'
+        $excluded+=@('broker_retry_loopback','broker_pairing_loopback')
     }
     $plan=Invoke-GateChild $ctest ($argsList+@('--show-only=json-v1')) $work 20
     if ($plan.Code) { throw "CTest enumeration failed ($($plan.Code))." }

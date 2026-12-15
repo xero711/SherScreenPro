@@ -21,7 +21,10 @@ struct InputEvent {
     int32_t delta{}; uint16_t key{}; // WHEEL_DELTA units; Win32 virtual key
     bool extended{}; std::wstring text; // IME committed text, bounded
 };
-struct Permissions { bool view{}, ink{}, mouse{}, keyboard{}, clipboard{}; };
+struct Permissions {
+    bool view{}, ink{}, mouse{}, keyboard{}, clipboard{};
+    bool audio{}; // Host system output only; off on every new request.
+};
 enum class VideoMode:uint8_t { LowLatency, Balanced, Quality, LowBandwidth };
 struct Quality { int height{0}, fps{60}; VideoMode mode{VideoMode::LowLatency}; }; // 0=auto, 480/720/1080/1440
 struct Monitor {
@@ -66,6 +69,7 @@ struct Snapshot {
     std::shared_ptr<const Frame> frame;
     bool hotkey{}, host{}, wan_ready{}, direct_unavailable{};
     bool decoder_fallback{}; // New view-only generation after a lower decoder profile was requested.
+    bool audio_muted{}, audio_failed{}; // Local viewer mute / local output-device error, not peer permissions.
     bool supports_120{}; // Current direct route and peer capability; false until confirmed.
 };
 class Engine {
@@ -90,6 +94,7 @@ public:
     void switch_monitor(uint64_t selected_id); // revokes remote control
     void set_permissions(Permissions);
     void set_quality(Quality);
+    void set_audio_muted(bool); // Viewer only, local playback, never grants audio.
     void disconnect();
     void send_ink(InkEvent);
     std::vector<InkEvent> drain_ink();
@@ -102,6 +107,7 @@ private:
     struct FixtureTag {};
     explicit Engine(FixtureTag);
     friend struct ControlledTest;
+    friend struct EngineLoopbackFixture; // Inert test-only constructor, no runtime selector.
 };
 int run_ui(HINSTANCE,int,Engine&);
 }

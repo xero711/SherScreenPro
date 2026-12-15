@@ -7,7 +7,7 @@ param(
   [string]$OpenSslRuntimeDirectory,
   [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedRtcSha256,
   [switch]$PrebuiltEvaluationOnly,
-  [ValidatePattern('^[0-9]+(\.[0-9]+){2}$')][string]$Version = '1.0.2'
+  [ValidatePattern('^[0-9]+(\.[0-9]+){2}$')][string]$Version = '1.0.3'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

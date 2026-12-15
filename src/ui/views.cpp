@@ -122,13 +122,16 @@ void Shell::dashboard(Canvas& c,Surface& s) {
     const bool nav=page_!=Page::Home && !host() && !pending();
     const bool busy=snap_.state!=State::Idle && snap_.state!=State::Error;
     const float b=body.r;
-    if(!busy && page_==Page::Home) {
-        action(c,s,Command::ChooseInternet,box(x+232,17,126,38),tr(L"インターネット",L"Internet"),
-               Icon::None,internet_?Variant::Primary:Variant::Outline,true,
-               tr(L"離れた場所の相手と接続",L"Connect to someone on another network"));
-        action(c,s,Command::ChooseLan,box(x+364,17,139,38),tr(L"同じネットワーク",L"Local network"),
-               Icon::None,internet_?Variant::Outline:Variant::Primary,true,
-               tr(L"同じWi-Fiや有線LANの中で直接接続",L"Connect directly on the same Wi-Fi or wired LAN"));
+    if(!busy && page_==Page::Home)
+        c.text(tr(L"同じLANでもインターネットが必要です",L"Internet required, even on a LAN"),
+               box(x+231,17,width-493,38),13.f,t.light,false,center);
+    // The live audio indicator reflects the granted state, not unapplied edits.
+    // Keep the control warning visible even if the audio endpoint fails.
+    if(host() && !draining_ && (snap_.permissions.audio || snap_.audio_failed)) {
+        const auto failed=snap_.audio_failed;
+        c.text(failed?tr(L"音声エラー：出力先を確認",L"Audio error: check output"):
+                      tr(L"PCの音声を共有中",L"Sharing PC audio"),
+               box(x+231,17,width-493,38),13.5f,failed?t.danger:t.accent,true,center);
     }
     const float status_x=b-255;
     const bool warn=page_==Page::Home && show_connection_error();
@@ -144,7 +147,18 @@ void Shell::dashboard(Canvas& c,Surface& s) {
     else action(c,s,nav?Command::Home:Command::Settings,box(b-118,17,118,38),
                nav?tr(L"戻る",L"Back"):tr(L"設定",L"Settings"),nav?Icon::Back:Icon::Settings,
                Variant::Outline,!busy);
-    if(verifying())pairing(c,s,body);
+    if(verifying()) {
+        // A legacy manual-verification state must fail closed.
+        // No matching action and no grant actions on this path, only cancel.
+        card(c,body,t);
+        c.text(tr(L"この接続方法には対応していません",L"This connection method is not supported"),
+               box(x,body.t+93,width,40),20,t.fg,true,center);
+        c.text(tr(L"両方のPCを最新版に更新し、新しいコードでやり直してください。",
+                  L"Update both PCs and use a new request code."),
+               box(x,body.t+151,width,32),14,t.light,false,center);
+        action(c,s,Command::Stop,box(x+(width-230)*.5f,body.b-106,230,46),
+               tr(L"接続を中止",L"Cancel connection"),Icon::Close,Variant::Danger);
+    }
     else if(host() || pending())consent(c,s,body);
     else if(page_==Page::Settings)settings(c,s,body);
     else if(page_!=Page::Home)devices(c,s,body);
@@ -152,15 +166,12 @@ void Shell::dashboard(Canvas& c,Surface& s) {
     const auto message=!notice_.empty()?notice_:warn?connection_error():
         host()?(hot_?str(tr(L"緊急停止：Ctrl + Alt + Esc",L"Emergency stop: Ctrl + Alt + Esc")):
                      str(tr(L"緊急キーなし。共有バーから停止してください",L"No hotkey. Use Stop on the sharing bar."))):
-        pending()?str(tr(L"相手を確認し、必要な権限だけを許可してください",L"Verify the peer and grant only what is needed.")):
-        str(tr(L"共有する人が許可するまで、画面は送信されません",L"Every session requires approval from the host."));
+        pending()?str(tr(L"4桁のコードだけでは相手の本人確認はできません。心当たりのないリクエストは拒否してください。",
+                         L"A code cannot prove who the viewer is. Decline unexpected requests.")):
+        str(tr(L"共有する人が許可するまで、画面も音声も送信されません",L"No screen or sound is sent until the host approves."));
     const float foot=std::min(body.b+12,s.h-40);
     c.icon(warn?Icon::Info:Icon::Shield,box(x+1,foot+5,18,18),warn?t.danger:t.accent);
-    c.text(message,box(x+26,foot,width-(warn?26.f:188.f),28),13.5f,warn?t.danger:t.light);
-    if(!warn) {
-        const auto net=internet_?tr(L"インターネット",L"Internet"):tr(L"同じネットワーク",L"Local network");
-        c.text(net,box(b-156,foot,156,28),13.f,t.light,false,right);
-    }
+    c.text(message,box(x+26,foot,width-26,28),13.5f,warn?t.danger:t.light);
     if(host() && stats_)statistics(c,s);
 }
 void Shell::home(Canvas& c,Surface& s,Rect r) {
@@ -168,7 +179,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
     const bool listen=snap_.state==State::Listening;
     const bool wait=snap_.state==State::Connecting || snap_.state==State::Waiting;
     const bool retry=show_connection_error();
-    const bool blocked=internet_ && retry && snap_.direct_unavailable;
+    const bool blocked=retry && snap_.direct_unavailable;
     const bool usable=request_code_ready();
     const float w=(r.w()-20)*.5f;
     const auto a=box(r.l,r.t,w,r.h()),b=box(a.r+20,r.t,w,r.h());
@@ -205,7 +216,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
     }else if(wait) {
         // No duplicate, disabled "create" buttons while we are already connecting.
         c.icon(Icon::Shield,box(l.l,l.b-32,18,18),t.accent);
-        c.text(tr(L"番号の確認と共有側の許可が必要です",L"Verification and host approval required."),
+        c.text(tr(L"共有する人の承認が必要です",L"The host must approve your request."),
                box(l.l+25,l.b-48,l.w()-25,48),13.5f,t.light);
     }else {
         action(c,s,Command::Listen,box(l.l,l.b-48,l.w(),48),
@@ -236,10 +247,9 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         }
         c.text(tr(L"信頼できる相手にだけ渡してください",L"Share privately. One use only."),
                box(z.l,z.t+230,z.w(),26),15,t.fg,true);
-        c.text(snap_.wan_ready?tr(L"相手も「インターネット」で4桁を入力します",L"Choose Internet and enter all 4 digits."):
-                               tr(L"相手も「同じネットワーク」で4桁を入力します",L"Choose Local network and enter all 4 digits."),
+        c.text(tr(L"相手が4桁を入力してリクエストを送ります",L"The viewer enters all 4 digits and sends a request."),
                box(z.l,z.t+262,z.w(),24),13.f,t.light);
-        c.text(tr(L"1回限りです。次に確認番号を読み合わせます",L"Next, compare the entire check code."),
+        c.text(tr(L"届いたら権限を選んで承認します。コードは1回限り",L"Choose permissions and approve when it arrives."),
                box(z.l,z.t+288,z.w(),24),13.f,t.light);
         if(!hot_ || !session_watch_)c.text(tr(L"保護機能が使えないため遠隔操作は無効です",
             L"Remote input disabled: safeguard unavailable."),box(z.l,z.b-31,z.w(),28),13,t.danger);
@@ -256,8 +266,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         case ConnectPhase::Signaling:
             title=snap_.host?tr(L"リクエストコードを生成中",L"Generating request code"):
                              tr(L"相手を検索中",L"Finding the host");
-            detail=internet_?tr(L"接続先の情報を交換中です。ログインは不要です",L"Exchanging connection details. No sign-in."):
-                             tr(L"同じネットワーク内で接続を準備しています",L"Setting up a local network connection.");
+            detail=tr(L"コードで接続先を確認中です。ログインは不要です",L"Checking the code. No sign-in required.");
             break;
         case ConnectPhase::Direct:
             title=tr(L"直接接続を試行中",L"Trying direct P2P");
@@ -269,7 +278,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
             break;
         case ConnectPhase::Authenticating:
             title=tr(L"接続を検証中",L"Securing the connection");
-            detail=tr(L"両方の端末で接続先を確認しています",L"Checking the connection on both PCs.");
+            detail=tr(L"端末間の暗号化通信を確認しています",L"Checking the encrypted connection.");
             break;
         default:
             title=tr(L"接続を準備中",L"Preparing the connection");
@@ -290,7 +299,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         return;
     }
     heading(c,z,Icon::Join,tr(L"相手の画面を見る",L"View a screen"));
-    const bool available=code_mode_available();
+    const bool available=internet_code_available_;
     const auto code=input_text(code_);
     const bool valid=valid_request_code(code);
     const bool invalid=!valid && (code.size()>=4 || code.find_first_not_of(L"0123456789")!=code.npos);
@@ -304,7 +313,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
     if(available)edit_rect(code_,field,accepting_code());
     else {
         edit_rect(code_,{},false);
-        c.text(tr(L"インターネット接続は利用できません",L"Internet mode is unavailable."),
+        c.text(tr(L"コードを利用できません",L"Request codes are unavailable."),
                pad(field,10,0),14,t.light,false,center);
     }
     action(c,s,Command::Join,box(z.l,z.t+151,z.w(),46),
@@ -313,9 +322,9 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
     c.fill(box(z.l,tip_y,z.w(),82),t.soft,10);
     std::wstring_view title,description,note;
     if(!available) {
-        title=tr(L"インターネット接続は未設定です",L"Internet mode is not configured");
-        description=tr(L"同じWi-Fiや有線LANにいる相手なら",L"If both PCs are on the same Wi-Fi or LAN,");
-        note=tr(L"「同じネットワーク」を選んでください",L"choose Local network on both PCs.");
+        title=tr(L"コードの発行先が利用できません",L"Code service unavailable");
+        description=tr(L"同じLAN内でも接続にはコードが必要です",L"Even local connections require a code.");
+        note=tr(L"両方のPCを最新版に更新してください",L"Update the app on both PCs.");
     }else if(blocked) {
         title=tr(L"直接接続できませんでした",L"Direct connection failed");
         description=tr(L"回線によってはUDP通信が制限されています",L"Your network may restrict UDP traffic.");
@@ -324,9 +333,8 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         title=!retry?tr(L"コードは1回限りです",L"Each code works only once"):
             last_host_?tr(L"新しいコードを生成してください",L"Generate a new request code"):
                        tr(L"相手から新しいコードを受け取ります",L"Ask the host for a new request code");
-        description=internet_?tr(L"両方のPCで「インターネット」を選びます",L"Choose Internet on both PCs."):
-                              tr(L"両方のPCで「同じネットワーク」を選びます",L"Choose Local network on both PCs.");
-        note=tr(L"送信後、確認番号をすべて読み合わせます",L"After sending, compare the entire check code.");
+        description=tr(L"共有する人から受け取った4桁を入力します",L"Enter the 4 digits you received from the host.");
+        note=tr(L"リクエストを送信し、共有側の承認を待ちます",L"Send the request and wait for approval.");
     }
     c.text(title,box(z.l+12,tip_y+6,z.w()-24,23),14,t.accent,true);
     c.text(description,box(z.l+12,tip_y+29,z.w()-24,22),12.5f,t.fg);
@@ -378,19 +386,13 @@ void Shell::settings(Canvas& c,Surface& s,Rect r) {
     c.icon(Icon::Network,box(z.l,z.t+176,24,24),t.accent);
     c.text(tr(L"ログイン不要の接続",L"No account required"),
            box(z.l+34,z.t+172,z.w()-36,32),17,t.fg,true);
-    c.text(tr(L"接続には4桁のリクエストコードを使います。",L"Use a 4-digit request code to connect."),
+    c.text(tr(L"同じLAN内でもインターネットが必要です。",L"Internet access is required, even on a LAN."),
            box(z.l,z.t+214,z.w(),26),13.5f,t.light);
-    c.text(tr(L"毎回、確認番号の照合と共有側の許可が必要です。",L"Both peers verify. The host approves sharing."),
+    c.text(tr(L"コードで相手を探し、PC同士で直接通信します。",L"Codes pair the PCs for a direct connection."),
            box(z.l,z.t+242,z.w(),26),13.5f,t.light);
-    const bool has_turn=!config_.turn_url.empty();
-    c.text(has_turn
-               ? tr(L"任意の TURN 設定あり（接続は未確認）",L"TURN configured · not tested")
-               : tr(L"標準の接続では中継サーバーを使いません",L"Standard connections do not use a relay."),
-           box(z.l,z.t+270,z.w(),26),13.f,has_turn?t.accent:t.light,has_turn);
-    const float btn_w=(z.w()-10)*.5f;
-    action(c,s,Command::Help,box(z.l,z.b-44,btn_w,42),tr(L"接続方法",L"Setup guide"),Icon::Info,Variant::Outline);
-    action(c,s,Command::Turn,box(z.l+btn_w+10,z.b-44,btn_w,42),tr(L"TURN設定",L"TURN settings"),Icon::Network,
-           has_turn?Variant::Selected:Variant::Outline);
+    c.text(tr(L"毎回、共有する人が権限を選んで承認します。",L"The host approves permissions each time."),
+           box(z.l,z.t+270,z.w(),26),13.f,t.light);
+    action(c,s,Command::Help,box(z.l,z.b-44,z.w(),42),tr(L"接続方法",L"Setup guide"),Icon::Info,Variant::Outline);
 }
 void Shell::devices(Canvas& c,Surface& s,Rect r) {
     const auto& t=theme_;
@@ -404,19 +406,18 @@ void Shell::devices(Canvas& c,Surface& s,Rect r) {
             c.text(title,box(r.l+47,top,r.w()-50,25),16,t.fg,true);
             c.text(body,box(r.l+47,top+25,r.w()-50,22),13.5f,t.light);
         };
-        row(61,1,tr(L"両方のPCで接続方法をそろえる",L"Choose the same connection mode on both PCs"),
-            tr(L"離れた場所なら「インターネット」、同じWi-Fiや有線LANなら「同じネットワーク」を選びます。",
-               L"Choose Internet to connect remotely, or Local network if both PCs are on the same Wi-Fi or LAN."));
-        row(128,2,tr(L"共有する人は「リクエストコードを生成」、見る人は「リクエストを送信」",
-                     L"The host selects Generate request code. The viewer selects Send request"),
-            tr(L"共有する画面を選び、4桁を相手にだけ伝えます。見る人はその4桁を入力してから送信します。",
-               L"Choose a display and share the code privately. The viewer enters all 4 digits before sending."));
-        row(195,3,tr(L"双方で確認番号をすべて読み合わせる",L"Compare every group of the check code"),
-            tr(L"通話や対面で全組が同じなら双方で「一致を確認」。1文字でも違う、または不明なら中止します。",
-               L"Compare over a trusted call or in person. Both confirm only an exact match. If unsure, cancel."));
-        row(262,4,tr(L"共有する人が「許可して共有を開始」を選ぶ",L"The host selects Approve and share"),
-            tr(L"共有する画面を確認し、書き込みや遠隔操作など、必要な操作だけを許可します。",
-               L"Check the selected display. Only grant permissions that are needed, such as drawing or remote control."));
+        row(61,1,tr(L"両方のPCをインターネットに接続",L"Connect both PCs to the Internet"),
+            tr(L"同じLANでも、離れた場所でも手順は同じです。コードの発行と照合にはインターネットが必要です。",
+               L"Even on the same LAN, both PCs need Internet access to generate and look up the code."));
+        row(128,2,tr(L"共有する人が「リクエストコードを生成」を選ぶ",L"The host selects Generate request code"),
+            tr(L"共有する画面を選び、表示された4桁を信頼できる相手だけに伝えます。",
+               L"Choose the display to share. Give the 4 digits privately to someone you trust."));
+        row(195,3,tr(L"見る人が4桁を入力して「リクエストを送信」を選ぶ",L"The viewer enters all 4 digits and selects Send request"),
+            tr(L"先頭の0も入力してください。リクエストを送ったら、共有する人の承認を待ちます。",
+               L"Include any leading zeroes. Wait for the host to approve your request."));
+        row(262,4,tr(L"共有する人が権限を選び「許可して共有を開始」を選ぶ",L"The host chooses permissions and selects Approve and share"),
+            tr(L"必要な権限だけオンにします。PCの音声には他のアプリの音も含まれます。心当たりがなければ拒否します。",
+               L"Only grant what is needed. PC audio includes other apps. Decline unexpected requests."));
         c.text(tr(L"使用済み・期限切れのコードは使えません。共有する人が新しいコードを生成してください。",
                   L"After a code is used or expires, the host needs to generate a new one."),
                box(r.l,r.b-29,r.w(),24),13.5f,t.accent,true);
@@ -437,50 +438,6 @@ void Shell::devices(Canvas& c,Surface& s,Rect r) {
                Icon::Display,Variant::Outline,true,tr(L"新しいリクエストコードを入力",L"Enter a new request code"),true);
     }
 }
-void Shell::pairing(Canvas& c,Surface& s,Rect r) {
-    const auto& t=theme_;
-    card(c,r,t);
-    r=pad(r,28,24);
-    const float x=(r.r+r.l)*.5f;
-    const bool sent=snap_.matched;
-    const auto groups=comparison_groups();
-    const bool valid=groups!=0 && snap_.remaining_seconds>0;
-    const bool extended=groups==8;
-    c.icon(Icon::Shield,box(x-17,r.t,34,34),t.accent);
-    if(extended)c.text(route_label(snap_.peer),box(r.l,r.t,r.w()*.5f-34,30),13,t.light);
-    c.text(countdown(snap_.remaining_seconds),box(r.r-110,r.t,110,30),
-           16,snap_.remaining_seconds<=10?t.danger:t.accent,true,right,true);
-    c.text(valid?tr(L"両方の確認番号は同じですか？",L"Do both check codes match?"):
-                 tr(L"照合を続けられません",L"Cannot complete verification"),
-           box(r.l,r.t+40,r.w(),38),24,t.fg,true,center);
-    c.text(snap_.remaining_seconds<=0?tr(L"照合の制限時間を過ぎました。",L"The verification period has ended."):
-           extended?tr(L"通話または対面で、上から順に 8 組すべてを読み合わせてください。",
-                       L"On a trusted call or in person, compare all 8 groups, top row first."):
-           groups?tr(L"通話または対面で、4 組すべてを読み合わせてください。",
-                     L"Compare all 4 groups in person or on a trusted call."):
-                  tr(L"確認番号を正しく表示できません。",L"Unable to display the full check code."),
-           box(r.l,r.t+81,r.w(),27),15,t.light,false,center);
-    const auto y=r.t+115+(r.h()-368)*.35f;
-    for(size_t i=0;valid && i<groups;++i) {
-        const auto top=extended?y+static_cast<float>(i/4)*60:y+18;
-        const auto g=box(x-280+static_cast<float>(i%4)*143,top,131,extended?52.f:76.f);
-        c.fill(g,t.soft,12);
-        c.text(std::wstring_view(snap_.comparison).substr(5*i,4),g,32,t.accent,true,center,true);
-    }
-    if(!valid)c.icon(Icon::Info,box(x-21,y+35,42,42),t.danger);
-    const auto hint=!valid?tr(L"中止し、新しいリクエストコードでやり直してください。",L"Cancel and start again with a new request code."):
-        sent?tr(L"相手の確認を待っています。まだ共有は始まっていません。",L"Waiting for the other person. No screen sharing yet."):
-             tr(L"1文字でも違う、または相手を確認できないときは「中止」を選んでください。",
-                L"Cancel if any character differs or you cannot verify the other person.");
-    c.text(hint,box(r.l,y+120,r.w(),28),14,valid && sent?t.good:t.danger,true,center);
-    c.text(tr(L"一致を確認しても、共有側が画面と権限を承認するまで映像は送られません。",
-              L"The host must still approve a display and permissions before any video is sent."),
-           box(r.l,y+147,r.w(),24),13.5f,t.light,false,center);
-    action(c,s,Command::Stop,box(x-246,r.b-59,180,48),tr(L"中止",L"Cancel"),Icon::Close,Variant::Danger);
-    action(c,s,Command::Match,box(x-50,r.b-59,296,48),
-           valid && sent?tr(L"相手の確認待ち",L"Waiting for peer"):tr(L"一致を確認",L"Confirm exact match"),
-           Icon::Check,Variant::Primary,can_match());
-}
 void Shell::consent(Canvas& c,Surface& s,Rect r) {
     const auto& t=theme_;
     const bool active=host();
@@ -490,7 +447,7 @@ void Shell::consent(Canvas& c,Surface& s,Rect r) {
     const auto l=pad(a,24,22),z=pad(b,24,22);
     heading(c,l,active?Icon::Display:Icon::Join,active?tr(L"共有中の画面",L"Sharing this display"):
                                               tr(L"接続リクエスト",L"Incoming request"));
-    c.text(tr(L"接続先・経路",L"Peer or route"),box(l.l,l.t+53,l.w(),20),13,t.light,true);
+    c.text(tr(L"接続経路",L"Connection route"),box(l.l,l.t+53,l.w(),20),13,t.light,true);
     c.text(route_label(snap_.peer),box(l.l,l.t+75,l.w(),29),17,t.fg,true);
     action(c,s,Command::Monitor,box(l.l,l.t+120,l.w(),42),monitor_label(selected_),Icon::Display,
            Variant::Outline,!monitors_.empty() && !switching_ && !approval_sent_,{},true);
@@ -509,6 +466,7 @@ void Shell::consent(Canvas& c,Surface& s,Rect r) {
         const auto what=p.mouse||p.keyboard?tr(L"相手の操作を許可中",L"Remote control enabled"):
                         p.ink?tr(L"書き込みを許可中",L"Two-way ink enabled"):
                         p.clipboard?tr(L"テキスト共有を許可中",L"Text transfer enabled"):
+                        p.audio?tr(L"遠隔操作は許可していません",L"Remote control is off"):
                         tr(L"閲覧のみ",L"View only");
         c.fill(box(l.l,y,l.w(),40),p.mouse||p.keyboard?t.danger_soft:t.soft,10);
         c.icon(Icon::Shield,box(l.l+11,y+10,20,20),p.mouse||p.keyboard?t.danger:t.accent);
@@ -522,24 +480,29 @@ void Shell::consent(Canvas& c,Surface& s,Rect r) {
             box(l.l,l.t+284,l.w(),28),13,t.light);
     }else {
         c.icon(Icon::Shield,box(l.l,l.t+235,20,20),t.accent);
-        c.text(tr(L"選んだ画面だけを共有します",L"Only this display will be shared."),
+        c.text(grants_.audio?tr(L"選んだ画面とPCの音声を共有します",L"Share this display and PC audio."):
+                             tr(L"選んだ画面だけを共有します",L"Only this display will be shared."),
             box(l.l+28,l.t+231,l.w()-30,28),14,t.fg,true);
-        c.text(tr(L"許可を押すまで画面は送信されません。",L"No image is sent before approval."),
+        c.text(tr(L"許可するまで画面も音声も送信されません。",L"No screen or sound until you approve."),
             box(l.l,l.t+269,l.w(),25),13.5f,t.light);
         action(c,s,Command::Deny,box(l.l,l.b-46,l.w(),46),tr(L"接続を拒否",L"Decline request"),
                Icon::Close,Variant::Outline,!approval_sent_);
     }
-    heading(c,z,Icon::Shield,tr(L"相手に許可する操作",L"Permissions"));
-    const bool enabled=!approval_sent_ && !switching_;
+    heading(c,z,Icon::Shield,tr(L"共有と操作の権限",L"Sharing permissions"));
+    const bool enabled=!approval_sent_ && !switching_ && !draining_ && snap_.host &&
+        (active || snap_.remaining_seconds>0);
     const bool input=hot_ && session_watch_;
-    const float row=std::clamp((z.h()-153)/4.f,51.f,62.f);
-    toggle(c,s,Command::PermitInk,box(z.l-6,z.t+55,z.w()+12,row),tr(L"画面への書き込み",L"Two-way ink"),
+    const float row=std::clamp((z.h()-134)/5.f,47.f,62.f);
+    auto slot=[&](float n) {return box(z.l-6,z.t+46+row*n,z.w()+12,row);};
+    toggle(c,s,Command::PermitAudio,slot(0),tr(L"PCの音声を共有",L"Share PC audio"),
+        tr(L"既定の出力先の全アプリの音（マイクなし）",L"All apps on the default output · no mic"),grants_.audio,enabled);
+    toggle(c,s,Command::PermitInk,slot(1),tr(L"画面への書き込み",L"Two-way ink"),
         tr(L"ペンや図形を両方に表示",L"Show both people's annotations"),grants_.ink,enabled && (!active || overlay_ok_));
-    toggle(c,s,Command::PermitMouse,box(z.l-6,z.t+55+row,z.w()+12,row),tr(L"マウス操作",L"Mouse"),
+    toggle(c,s,Command::PermitMouse,slot(2),tr(L"マウス操作",L"Mouse"),
         tr(L"選択したモニターの範囲内のみ",L"Only inside the shared display"),grants_.mouse,enabled && input);
-    toggle(c,s,Command::PermitKeys,box(z.l-6,z.t+55+row*2,z.w()+12,row),tr(L"キーボード操作",L"Keyboard"),
+    toggle(c,s,Command::PermitKeys,slot(3),tr(L"キーボード操作",L"Keyboard"),
         tr(L"保護画面や別モニターでは停止",L"Stops off-display or on locked screens"),grants_.keyboard,enabled && input);
-    toggle(c,s,Command::PermitClip,box(z.l-6,z.t+55+row*3,z.w()+12,row),tr(L"クリップボード",L"Clipboard"),
+    toggle(c,s,Command::PermitClip,slot(4),tr(L"クリップボード",L"Clipboard"),
         tr(L"テキストのみ、送受信のたびに確認",L"Text only, confirm each transfer"),grants_.clipboard,enabled);
     const auto note=!input?tr(L"緊急キーまたはロック監視不可。操作は無効",L"Safeguard unavailable. Input is disabled."):
         (grants_.mouse || grants_.keyboard) && (!active || (grants_.mouse && !snap_.permissions.mouse) ||
@@ -557,15 +520,14 @@ void Shell::consent(Canvas& c,Surface& s,Rect r) {
                Icon::View,Variant::Danger);
         const auto& p=snap_.permissions;
         const bool dirty=p.mouse!=grants_.mouse || p.keyboard!=grants_.keyboard ||
-                         p.ink!=grants_.ink || p.clipboard!=grants_.clipboard;
+                         p.ink!=grants_.ink || p.clipboard!=grants_.clipboard || p.audio!=grants_.audio;
         action(c,s,Command::Apply,box(z.l+half+10,z.b-46,half,46),tr(L"適用",L"Apply"),
                Icon::Check,Variant::Primary,enabled && dirty);
     }else {
         action(c,s,Command::Approve,box(z.l,z.b-46,z.w(),46),
                approval_sent_?tr(L"承認中…",L"Approving…"):snap_.remaining_seconds<=0?tr(L"承認期限終了",L"Request expired"):
                               tr(L"許可して共有を開始",L"Approve and share"),
-               Icon::Check,Variant::Primary,enabled && selected_!=0 && snap_.remaining_seconds>0 &&
-                   GetTickCount64()-pending_since_>=800);
+               Icon::Check,Variant::Primary,can_approve());
     }
 }
 
@@ -596,10 +558,15 @@ void Shell::toolbar(Canvas& c,Surface& s) {
                          mode_==Mode::Draw?tr(L"書き込み中",L"Drawing"):tr(L"閲覧中",L"Viewing");
         const auto status=remote && bar?t.danger:t.accent;
         c.circle({x+9,28},4.5f,status);
-        c.text(state,box(x+21,9,102,37),14.5f,status,true);
+        if(bar && (p.audio || snap_.audio_failed) && !draining_) {
+            c.text(state,box(x+21,4,99,24),14,status,true);
+            c.text(snap_.audio_failed?tr(L"音声エラー",L"Audio error"):tr(L"PC音声共有中",L"Audio on"),
+                   box(x+21,28,99,21),12.5f,snap_.audio_failed?t.danger:t.accent,true);
+        }else c.text(state,box(x+21,9,102,37),14.5f,status,true);
         x+=120;
     }
     const bool compact=!bar && w<830.f;
+    const bool short_control=!bar && p.audio && w<874.f;
     if(!collapsed_) {
         if(!bar) {
             // Keep status and Escape visible *outside* the picture: a pill
@@ -615,7 +582,8 @@ void Shell::toolbar(Canvas& c,Surface& s) {
                 p.mouse && p.keyboard?tr(L"マウスとキーボードの遠隔操作",L"Mouse and keyboard control"):
                 p.mouse?tr(L"マウスのみ許可されています",L"Mouse only. Keyboard not granted"):
                         tr(L"キーボードのみ許可されています",L"Keyboard only. Mouse not granted");
-            button(Command::Control,99,control_label,remote?Icon::Cursor:Icon::Shield,
+            button(Command::Control,short_control?75.f:99.f,control_label,
+                   short_control?Icon::None:remote?Icon::Cursor:Icon::Shield,
                    controlling?Variant::Active:Variant::Ghost,ready,control_hint);
             button(Command::Type,34,L"",Icon::Keyboard,Variant::Ghost,mode_==Mode::Control && p.keyboard && ready,
                    tr(L"日本語・テキスト入力",L"Type text or compose with IME"));
@@ -625,7 +593,7 @@ void Shell::toolbar(Canvas& c,Surface& s) {
                mode_==Mode::Draw?Variant::Selected:Variant::Ghost,ink_ok,
                mode_==Mode::Draw?tr(L"書き込みを終了（右クリック）",L"Stop drawing (right-click)"):
                                    tr(L"書き込みを開始",L"Start drawing"));
-        button(Command::Tool,bar?113.f:compact?72.f:89.f,tool_name(tool_.type),Icon::None,
+        button(Command::Tool,bar?113.f:(compact || short_control)?72.f:89.f,tool_name(tool_.type),Icon::None,
                mode_==Mode::Draw?Variant::Selected:Variant::Normal,ink_ok,tr(L"書き込みツール",L"Drawing tools"),true);
         button(Command::Style,34,L"",Icon::Palette,Variant::Ghost,ink_ok,tr(L"色・太さ・自動消去",L"Colour, width & expiry"));
         button(Command::Undo,34,L"",Icon::Undo,Variant::Ghost,ink_ok,tr(L"元に戻す",L"Undo"));
@@ -634,7 +602,7 @@ void Shell::toolbar(Canvas& c,Surface& s) {
         x+=6;c.line({x-1,17},{x-1,39},t.line);x+=8;
         if(bar) {
             button(Command::Revoke,106,tr(L"権限取消",L"Revoke"),Icon::Shield,Variant::Danger,
-                   host() && (remote || p.ink || p.clipboard),tr(L"閲覧以外の権限を取り消す",L"Revoke all but viewing"));
+                   host() && (remote || p.ink || p.clipboard || p.audio),tr(L"閲覧以外の権限を取り消す",L"Revoke all but viewing"));
             button(Command::Settings,36,L"",Icon::Settings,Variant::Ghost,ready,
                    tr(L"共有する画面・権限・統計",L"Display, permissions & statistics"));
         }else {
@@ -650,6 +618,15 @@ void Shell::toolbar(Canvas& c,Surface& s) {
     }
     const float stop_width=bar?101.f:93.f;
     if(!bar) {
+        if(p.audio) {
+            const auto hint=snap_.audio_muted?tr(L"共有音声のミュートを解除",L"Unmute shared audio"):
+                snap_.audio_failed?tr(L"音声エラー：出力先を確認（クリックでミュート）",
+                                      L"Audio error: check output. Click to mute."):
+                                   tr(L"共有音声をミュート",L"Mute shared audio");
+            button(Command::MuteAudio,34,L"",snap_.audio_muted?Icon::Muted:Icon::Volume,
+                   snap_.audio_failed?Variant::Danger:snap_.audio_muted?Variant::Outline:Variant::Selected,
+                   ready && viewer() && !snap_.host && p.view,hint);
+        }
         const float capture_edge=w-stop_width-15.f;
         const bool label=capture_edge-x>=140.f;
         const float size=label?140.f:34.f;
@@ -768,23 +745,10 @@ void Shell::dialog_view(Canvas& c,Surface& s) {
         c.fill(field,t.surface,9);c.border(field,t.accent,9,1.5f);
         edit_rect(entry_,field,true);break;
     }
-    case Dialog::Turn: {
-        title=tr(L"TURN リレーサーバー（任意）",L"TURN relay server (optional)");
-        sub=tr(L"管理者から渡されたURLを入力（空欄で解除・複数は ; 区切り）",
-               L"Use the URL from your admin. Leave empty to clear. Separate URLs with ;");
-        ok=tr(L"保存",L"Save");
-        const auto field=box(q.l,q.t+80,q.w(),44);
-        c.fill(field,t.surface,9);c.border(field,t.accent,9,1.5f);
-        edit_rect(entry_,field,true);
-        c.text(tr(L"例：turn:user:pass@turn.example.com:3478  ·  URLはこのPCに保存されます",
-                  L"Example: turn:user:pass@turn.example.com:3478  ·  Saved on this PC"),
-               box(q.l,q.t+130,q.w(),22),11.5f,t.light);
-        break;
-    }
     case Dialog::Switch:
         title=tr(L"共有するモニターを変更しますか？",L"Change the shared display?");
         sub=monitor_label(switch_id_);
-        detail=tr(L"書き込みを消去。遠隔操作とクリップボードは再許可が必要です。",L"Ink clears. Grant control and clipboard again after switching.");
+        detail=tr(L"書き込みを消去。操作・音声・クリップボードの許可を解除します。",L"Ink clears. Control, audio and clipboard access will stop.");
         ok=tr(L"切り替える",L"Switch");break;
     case Dialog::Quality:
         title=tr(L"共有中の画質を変更しますか？",L"Change video quality?");

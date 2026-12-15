@@ -71,19 +71,23 @@ bool ControlledTest::run(std::ostream& out,bool benchmark,unsigned durationSecon
         guest.confirm_match(challenge);
         until([&]{auto [a,b]=pair();return a.state==State::Pending&&b.state==State::Waiting;},10000,"connection timeout");
         auto [a0,b0]=pair();
-        demand(a0.code.empty()&&!a0.permissions.view&&!b0.permissions.view&&!a0.frame&&!b0.frame,"data before approval");
+        demand(a0.code.empty()&&!a0.permissions.view&&!b0.permissions.view&&!a0.permissions.audio&&!b0.permissions.audio&&!a0.frame&&!b0.frame,"data before approval");
         out<<"PASS four-digit lookup -> mutual TLS comparison -> direct DTLS (ms): "<<elapsed(started)<<"; no capture before approval\n";
         const auto targets=host.monitors();
         auto height=benchmark?int(requestedHeight):720;
         const auto mode=requestedMode>=0?static_cast<VideoMode>(requestedMode):requireGpu?VideoMode::LowLatency:VideoMode::Balanced;
         out<<"profile="<<int(mode)<<" requested_fps="<<fps<<" require_direct_gpu="<<requireGpu<<'\n';
         const auto approveAt=now();
-        host.approve(targets.at(0).id,{true,true,false,false,true},{height,int(fps),mode});
+        host.approve(targets.at(0).id,{true,true,false,false,true,true},{height,int(fps),mode});
         until([&]{auto [a,b]=pair();return a.state==State::Sharing&&b.state==State::Viewing&&a.session==b.session&&a.monitor==b.monitor&&b.frame;},14000,"first frame timeout");
         auto [a,b]=pair();
         auto w=UINT(height*16/9)&~1u;
         demand(b.quality.fps==int(fps)&&a.quality.fps==int(fps),"requested FPS not negotiated");
-        demand(b.frame->width==w&&b.frame->height==UINT(height)&&b.permissions.view&&b.permissions.ink&&!b.permissions.keyboard&&!b.permissions.mouse,"invalid viewer rights/dimensions");
+        demand(b.frame->width==w&&b.frame->height==UINT(height)&&b.permissions.view&&b.permissions.ink&&b.permissions.audio&&!b.permissions.keyboard&&!b.permissions.mouse,"invalid viewer rights/dimensions");
+        guest.set_audio_muted(true);
+        until([&]{return guest.snapshot().audio_muted;},2000,"fixture audio mute did not take effect");
+        guest.set_audio_muted(false);
+        until([&]{return !guest.snapshot().audio_muted;},2000,"fixture audio unmute did not take effect");
         const size_t pixel=(size_t(b.frame->width)*b.frame->height*3/4+b.frame->width/2)*4;
         demand(b.frame->bgra.size()==size_t(w)*height*4&&b.frame->bgra[pixel]>100&&b.frame->bgra[pixel+2]<70,"incorrect H.264 pixels");
         out<<"PASS approved H.264 first decoded frame "<<w<<"x"<<height<<" (ms): "<<elapsed(approveAt)<<"; hardware encoder="<<a.stats.hardware<<" DXVA surface="<<b.stats.hardware<<'\n';
@@ -165,7 +169,7 @@ bool ControlledTest::run(std::ostream& out,bool benchmark,unsigned durationSecon
         until([&]{auto [h,v]=pair();return h.monitor!=a.monitor&&v.frame&&v.frame->monitor==h.monitor&&v.monitor==h.monitor&&v.frame->width<v.frame->height;},12000,"monitor transition");
         checkEncoder("portrait-IDR",host.snapshot());
         auto changed=guest.snapshot();
-        demand(!changed.permissions.keyboard&&!changed.permissions.mouse&&!changed.permissions.clipboard,"monitor switch grant leak");
+        demand(!changed.permissions.keyboard&&!changed.permissions.mouse&&!changed.permissions.clipboard&&!changed.permissions.audio,"monitor switch grant leak");
         arrow(guest,mark); // old generation, must not be echoed
         guest.send_clipboard(note);
         auto fresh=mark;fresh.monitor=changed.monitor;fresh.stroke+=3;

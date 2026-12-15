@@ -1,89 +1,98 @@
 #include "signaling/pairing.h"
+#include "signaling/broker.h"
+#include "signaling/wan_sdp.h"
+#include "security/random.h"
 #include <bcrypt.h>
 #include <algorithm>
 
 namespace sher::net::pairing {
 namespace {
 using namespace std::chrono_literals;
-enum class Stage : uint8_t { Choose=1, Received, Matched };
-constexpr auto display_lifetime=90s;
-constexpr auto protocol_lifetime=12s;
-constexpr size_t hash_offset=10;
-using Packet=std::array<uint8_t,hash_offset+32>;
-
-Packet packet(bool host,Stage stage,const Proof& proof) {
-    Packet out{'S','H','E','R','P','A','I','R',static_cast<uint8_t>(stage),static_cast<uint8_t>(host?'H':'G')};
-    std::copy(proof.hash.begin(),proof.hash.end(),out.begin()+hash_offset);
-    return out;
-}
-bool read(Peer& peer,bool remoteHost,Stage stage,const Proof& proof,bool mayHaveHeartbeat=false) {
-    const auto expected=packet(remoteHost,stage,proof);
-    const auto batch=peer.drain(1);
-    if(batch.empty())return false;
-    const auto& m=batch.front();
-    // The other end can begin Heartbeats immediately after confirmed.
-    // Never process them here and never accept a grant/data before Match.
-    if(mayHaveHeartbeat&&m.lane==Lane::Health)return false;
-    demand(m.lane==Lane::Session&&std::equal(m.data.begin(),m.data.end(),expected.begin(),expected.end()),
-           "comparison protocol mismatch");
-    return true;
-}
-void send(Peer& peer,bool host,Stage stage,const Proof& proof) {
-    demand(peer.send(Lane::Session,packet(host,stage,proof)),"comparison link lost");
-}
-void expect(Peer& peer,bool host,Stage stage,const Proof& proof,std::stop_token stop) {
-    const auto end=now()+protocol_lifetime;
-    while(!stop.stop_requested()&&!peer.failed()&&now()<end){
-        if(read(peer,host,stage,proof))return;
-        peer.wait(20);
+using Nonce=std::array<uint8_t,16>;
+constexpr auto mismatch="broker protocol mismatch";
+constexpr size_t hashOffset=10,hostOffset=42,guestOffset=58;
+static_assert(guestOffset+sizeof(Nonce)==sizeof(Binding::Packet));
+Nonce fresh_nonce(){
+    for(;;){
+        auto value=security::fresh<Nonce>();
+        if(value!=Nonce{})return value;
     }
-    throw std::runtime_error("comparison protocol mismatch");
 }
 }
-Proof::Proof(Route mode,std::string_view locator,std::string_view offer,std::string_view answer) {
-    demand((mode==Route::Broker||mode==Route::CustomBroker)&&locator.size()==4&&
-           locator.find_first_not_of("0123456789")==locator.npos&&!offer.empty()&&offer.size()<=35000&&
-           !answer.empty()&&answer.size()<=35000,"comparison transcript invalid");
+
+Binding::Binding(bool host,std::string_view locator,std::string_view offer,std::string_view answer):host_(host) {
+    demand(broker::digits(locator)&&wan::description(offer,true,broker::fixture())&&
+           wan::description(answer,false,broker::fixture()),"broker transcript invalid");
+    // Keep the canonical role-ordered SHA-256 transcript (route 0 = v5).
+    // Only the new, versioned binding statements are accepted over DTLS.
     std::string transcript="SherScreenPro/0.6.3/Rendezvous/";
-    transcript.push_back(static_cast<char>(mode));
-    auto field=[&](std::string_view data){
+    transcript.reserve(96+offer.size()+answer.size());
+    transcript.push_back('\0');
+    const auto field=[&](std::string_view data){
         transcript+=std::to_string(data.size());transcript.push_back(':');transcript.append(data);
     };
     field(locator);field(offer);field(answer);
     const auto res=BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,reinterpret_cast<PUCHAR>(transcript.data()),
-                             static_cast<ULONG>(transcript.size()),hash.data(),static_cast<ULONG>(hash.size()));
+                             static_cast<ULONG>(transcript.size()),hash_.data(),static_cast<ULONG>(hash_.size()));
     SecureZeroMemory(transcript.data(),transcript.size());
-    demand(res>=0,"comparison hash failed");
-    constexpr wchar_t hex[]=L"0123456789ABCDEF";
-    for(size_t i=0;i<16;++i){
-        if(i&&i%2==0)shown+=L'-';
-        const auto b=hash[i];shown+=hex[b>>4];shown+=hex[b&15];
-    }
+    demand(res>=0,"broker hash failed");
+    (host_?hostNonce_:guestNonce_)=fresh_nonce();
 }
-void confirm(Peer& peer,bool host,const Proof& proof,std::stop_token stop,const Match& match) {
-    demand(match&&peer.ready()&&peer.valid_active_route()&&!stop.stop_requested(),"comparison invalid route");
-    if(host){
-        send(peer,true,Stage::Choose,proof);
-        expect(peer,false,Stage::Received,proof,stop);
-    }else{
-        expect(peer,true,Stage::Choose,proof,stop);
-        send(peer,false,Stage::Received,proof);
+bool Binding::complete()const noexcept{return step_==Step::Done;}
+bool Binding::sender_host()const noexcept{return step_==Step::Challenge||step_==Step::Bound;}
+bool Binding::sending()const noexcept{return !complete()&&host_==sender_host();}
+bool Binding::awaiting_ack()const noexcept{return host_&&step_==Step::Ack;}
+void Binding::advance()noexcept{step_=static_cast<Step>(static_cast<uint8_t>(step_)+1);}
+Binding::Packet Binding::packet()const {
+    Packet out{'S','H','E','R','B','R','K','3',static_cast<uint8_t>(step_),
+               static_cast<uint8_t>(sender_host()?'H':'G')};
+    std::copy(hash_.begin(),hash_.end(),out.begin()+hashOffset);
+    std::copy(hostNonce_.begin(),hostNonce_.end(),out.begin()+hostOffset);
+    if(step_!=Step::Challenge)std::copy(guestNonce_.begin(),guestNonce_.end(),out.begin()+guestOffset);
+    return out;
+}
+Binding::Packet Binding::emit(){
+    demand(sending(),mismatch);
+    auto data=packet();
+    advance();return data;
+}
+void Binding::receive(std::span<const uint8_t> bytes){
+    demand(!complete()&&!sending()&&bytes.size()==sizeof(Packet),mismatch);
+    auto expected=packet();
+    const bool learning=step_==Step::Challenge||step_==Step::Response;
+    Nonce other{};
+    if(learning){
+        const auto start=step_==Step::Challenge?hostOffset:guestOffset;
+        std::copy_n(bytes.data()+start,other.size(),other.begin());
+        demand(other!=Nonce{}&&other!=(host_?hostNonce_:guestNonce_),mismatch);
+        std::copy(other.begin(),other.end(),expected.data()+start);
     }
-    const auto route=peer.route();
-    const auto end=now()+display_lifetime;
-    bool sent{},received{};
-    while(!stop.stop_requested()&&!peer.failed()&&now()<end){
-        if(!sent&&match(proof.shown,route)){
-            send(peer,host,Stage::Matched,proof);
-            sent=true;
+    demand(std::equal(bytes.begin(),bytes.end(),expected.begin(),expected.end()),mismatch);
+    if(learning)(host_?guestNonce_:hostNonce_)=other;
+    advance();
+}
+void confirm_broker(Peer& peer,bool host,std::string_view locator,std::string_view offer,
+                    std::string_view answer,std::stop_token stop){
+    demand(!stop.stop_requested()&&broker::status()==broker::Status::Active&&
+           (broker::fixture()||broker::legal_origin(broker::origin()))&&
+           peer.begin_broker_binding(host,offer,answer),mismatch);
+    Binding binding(host,locator,offer,answer);
+    const auto end=now()+12s;
+    while(!binding.complete()){
+        demand(!stop.stop_requested()&&peer.ready()&&peer.valid_active_route()&&now()<end,mismatch);
+        if(binding.sending()){
+            demand(peer.send(Lane::Session,binding.emit()),"broker link lost");
+            continue;
         }
-        if(!received)received=read(peer,!host,Stage::Matched,proof,sent);
-        if(sent&&received){
-            demand(peer.valid_active_route()&&match({},route),"comparison canceled");
-            return;
-        }
-        peer.wait(35);
+        const auto batch=peer.drain(1);
+        if(batch.empty()){peer.wait(20);continue;}
+        const auto& message=batch.front();
+        // The unordered health lane can overtake the final reliable ACK.
+        // It can never advance a state, create a session or grant permission.
+        if(binding.awaiting_ack()&&message.lane==Lane::Health)continue;
+        demand(message.lane==Lane::Session,mismatch);
+        binding.receive(message.data);
     }
-    throw std::runtime_error("comparison expired");
+    demand(!stop.stop_requested()&&peer.ready()&&peer.valid_active_route()&&now()<end,mismatch);
 }
 }

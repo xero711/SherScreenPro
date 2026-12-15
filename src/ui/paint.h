@@ -33,7 +33,7 @@ enum class Icon {
     None, Logo, Display, Join, Network, History, Settings, View, Pen, Cursor, Shield, Back,
     Expand, Collapse, Palette, Undo, Redo, Trash, Full, Stats, Clipboard, Stop, Check,
     Down, Close, Copy, Refresh, Keyboard, Dot, Arrow, Text, Mouse, Info, Pause, Play,
-    ChevronRight, Sun, Moon, Marker, Highlighter, Line, Circle, Rect, Laser, Eraser
+    ChevronRight, Sun, Moon, Marker, Highlighter, Line, Circle, Rect, Laser, Eraser, Volume, Muted
 };
 struct Graphics {
     ComPtr<ID2D1Factory> d2d;

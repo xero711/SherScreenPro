@@ -106,6 +106,13 @@ void Canvas::icon(Icon kind,Rect r,Color c) {
         l(3,21,9,21);l(15,21,21,21);l(21,21,21,15);break;
     case Icon::Stats:fill(b(3,12,4,9),c,1*k);fill(b(10,7,4,14),c,k);
         fill(b(17,3,4,18),c,k);break;
+    case Icon::Volume:case Icon::Muted:
+        l(2,9,6,9);l(6,9,12,4);l(12,4,12,20);l(12,20,6,15);l(6,15,2,15);l(2,15,2,9);
+        if(kind==Icon::Volume) {
+            l(15,9,16.5f,12);l(16.5f,12,15,15);
+            l(18.5f,6,21,10);l(21,10,21,14);l(21,14,18.5f,18);
+        }else {l(16,9,22,15);l(22,9,16,15);}
+        break;
     case Icon::Clipboard:q(5,4,14,17);q(9,2,6,4);l(9,11,15,11);l(9,15,13,15);break;
     case Icon::Stop:fill(b(5,5,14,14),c,3*k);break;
     case Icon::Check:l(4,12,9,17);l(9,17,20,6);break;

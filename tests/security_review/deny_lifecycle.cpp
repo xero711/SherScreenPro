@@ -1,7 +1,7 @@
-// Integration test via the real non-fixture Engine entry points. Both peers are
+// Integration test via the generated-only Engine fixture. Both peers are
 // local to this process. There is no approval, preview, capture, non-loopback discovery,
 // remote input, clip transfer, or third-party signaling in this test.
-#include "app/api.h"
+#include "tests/engine_fixture.h"
 #include "capture/device.h"
 #include "signaling/rendezvous.h"
 #include <chrono>
@@ -21,7 +21,7 @@ void require(bool ok, const char* why) {
 Snapshot safe_snapshot(Engine& e) {
     auto s = e.snapshot();
     const auto& p = s.permissions;
-    require(!p.view && !p.ink && !p.mouse && !p.keyboard && !p.clipboard,
+    require(!p.view && !p.ink && !p.mouse && !p.keyboard && !p.clipboard && !p.audio,
             "unexpected permission before approval");
     require(s.state != State::Sharing && s.state != State::Viewing && !s.frame && !s.monitor,
             "unexpected media before approval");
@@ -53,7 +53,7 @@ void match_both(Engine& host,Engine& guest){
     host.confirm_match(challenge);guest.confirm_match(challenge);
 }
 void lifecycle() {
-    Engine host, guest;
+    auto host=EngineLoopbackFixture::make(), guest=EngineLoopbackFixture::make();
     require(safe_snapshot(host).state == State::Idle && safe_snapshot(guest).state == State::Idle,
             "new engine not idle");
     // The public Engine API must reject a complete malformed submission
@@ -119,7 +119,7 @@ void lifecycle() {
 // no shortened deadlines, modified time source or substitute networking.
 void expiry() {
     using Clock = std::chrono::steady_clock;
-    Engine host, guest, unused;
+    auto host=EngineLoopbackFixture::make(), guest=EngineLoopbackFixture::make(), unused=EngineLoopbackFixture::make();
     host.listen();
     until(host,guest,[](const Snapshot& h,const Snapshot&){
         return h.state==State::Listening;
@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
         }
         require(argc == 1, "unexpected test argument");
         lifecycle();
-        std::cout << "PASS: production Engine loopback, host denial, viewer withdrawal, "
+        std::cout << "PASS: synthetic Engine loopback, host denial, viewer withdrawal, "
                      "cancel before join, no permissions or media, fresh invitations\n";
     } catch (const CheckError& e) {
         // Only fixed fixture messages. Do not log invitations, SDP or peer data.

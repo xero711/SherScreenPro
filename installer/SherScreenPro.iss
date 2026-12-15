@@ -5,7 +5,7 @@
   #define PackageOut "..\dist"
 #endif
 #ifndef ReleaseVersion
-  #define ReleaseVersion "1.0.2"
+  #define ReleaseVersion "1.0.3"
 #endif
 
 [Setup]

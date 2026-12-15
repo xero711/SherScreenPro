@@ -26,7 +26,8 @@ void require(bool ok,int line) {
 sher::Snapshot snapshot_data;
 std::vector<sher::InkEvent> sent;
 std::vector<sher::InputEvent> controls;
-unsigned releases{},approved{},rendered_count{},disconnects{},attempts{},matched_count{},issued{};
+unsigned releases{},approved{},rendered_count{},disconnects{},attempts{},denied{},mute_calls{},issued{};
+sher::Permissions approved_permissions{};
 bool seen_internet{};
 std::wstring test_clipboard;
 unsigned code_reads{},code_writes{};
@@ -46,17 +47,15 @@ std::vector<Monitor> Engine::monitors() const {
 Snapshot Engine::snapshot() const {return snapshot_data;}
 void Engine::listen(bool internet){seen_internet=internet;++issued;}
 void Engine::connect(std::wstring code,bool internet){seen_code=std::move(code);seen_internet=internet;++attempts;}
-void Engine::confirm_match(const std::wstring& value){
-    CHECK(value==snapshot_data.comparison);
-    ++matched_count;snapshot_data.matched=true;
-}
+// Intentionally no confirm_match implementation: a UI call to it must fail at link time.
 void Engine::preview(uint64_t){}
-void Engine::approve(uint64_t,Permissions,Quality){++approved;}
-void Engine::deny(){}
+void Engine::approve(uint64_t,Permissions p,Quality){++approved;approved_permissions=p;}
+void Engine::deny(){++denied;snapshot_data={};}
+void Engine::set_audio_muted(bool muted){++mute_calls;snapshot_data.audio_muted=muted;}
 void Engine::switch_monitor(uint64_t id){
     snapshot_data.selected_id=id;
     snapshot_data.permissions.mouse=false;snapshot_data.permissions.keyboard=false;
-    snapshot_data.permissions.clipboard=false;
+    snapshot_data.permissions.clipboard=false;snapshot_data.permissions.audio=false;
     ++snapshot_data.monitor;
 }
 void Engine::set_permissions(Permissions p){snapshot_data.permissions=p;++snapshot_data.monitor;}
@@ -162,7 +161,7 @@ struct NativeUiTests {
     }
     static void request_codes(Shell& app,bool save) {
         auto& m=app.main_;
-        CHECK(!app.config_.persistent && app.internet_ && !attempts && !issued && !approved);
+        CHECK(!app.config_.persistent && app.internet_code_available_ && !attempts && !issued && !approved);
         // A desktop does not isolate the system clipboard. Only substitute in-memory
         // data, and verify the subclass is installed before dispatching edit messages.
         app.code_clipboard_.read=[](HWND){++code_reads;return test_clipboard;};
@@ -176,18 +175,18 @@ struct NativeUiTests {
             SetFocus(app.code_);CHECK(GetFocus()==app.code_);
             SendMessageW(app.code_,WM_KEYDOWN,VK_RETURN,0);
         };
-        for(bool internet:{false,true}) {
+        for(bool dark:{false,true}) {
             const auto before=attempts;
-            app.command(internet?Command::ChooseInternet:Command::ChooseLan,m);
-            CHECK(app.internet_==internet && app.accepting_code());
-            layout(app,m,830,570,internet?L"ja-home-wan":L"ja-home-lan",save);
+            app.theme_=Theme::make(dark);
+            CHECK(app.accepting_code());
+            layout(app,m,830,570,dark?L"ja-home-dark":L"ja-home-light",save);
             CHECK(m.find(Command::Listen)->hint==L"リクエストコードを生成" &&
                   m.find(Command::Join)->hint==L"リクエストを送信");
             for(auto invalid:{L"",L"123",L"12345",L"0000#old",L"127.0.0.1:2048#legacy",L"@room#secret",
                               L" 0042",L"0042 ",L"１２３４",L"00２1",L"0x34",L"+123",L"12 3",L"0000\t",
                               L"100.100.10.1 0142",L"SSP4 test-demo.trycloudflare.com AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA"}) {
                 SetWindowTextW(app.code_,invalid);press(m,Command::Join);
-                CHECK(attempts==before && !app.notice_.empty() && app.internet_==internet);
+                CHECK(attempts==before && !app.notice_.empty() && app.accepting_code());
                 test_clipboard=invalid;
                 SetWindowTextW(app.code_,L"9876"); // A failed paste must not leave a stale valid code.
                 const auto reads=code_reads;
@@ -209,26 +208,23 @@ struct NativeUiTests {
             CHECK(input_text(app.code_)==L"0000" && attempts==before);
             app.composing_=true;enter();CHECK(attempts==before);
             app.composing_=false;enter();
-            CHECK(seen_code==L"0000" && seen_internet==internet && attempts==before+1 && input_text(app.code_).empty());
+            CHECK(seen_code==L"0000" && seen_internet && attempts==before+1 && input_text(app.code_).empty());
             test_clipboard=L"0042";
             SetWindowTextW(app.code_,L"99");SendMessageW(app.code_,WM_PASTE,0,0);
             CHECK(input_text(app.code_)==L"0042" && attempts==before+1);
-            layout(app,m,830,570,internet?L"ja-entered-wan":L"ja-entered-lan",save);
+            layout(app,m,830,570,dark?L"ja-entered-dark":L"ja-entered-light",save);
             press(m,Command::Join);
-            CHECK(seen_code==L"0042" && seen_internet==internet && attempts==before+2 && input_text(app.code_).empty());
-            SetWindowTextW(app.code_,L"0142");
-            press(m,internet?Command::ChooseLan:Command::ChooseInternet);
-            CHECK(app.internet_!=internet && input_text(app.code_).empty());
-            app.command(internet?Command::ChooseInternet:Command::ChooseLan,m);
+            CHECK(seen_code==L"0042" && seen_internet && attempts==before+2 && input_text(app.code_).empty());
         }
+        app.theme_=Theme::make(false);
         CHECK(attempts==4 && !issued && !approved && !code_writes);
         app.notice_.clear();
-        std::printf("Request codes: LAN/Internet, WM_PASTE (%u memory reads), Enter, click, overflow and leading zeroes verified.\n",code_reads);
+        std::printf("Request codes: unified Worker, WM_PASTE (%u memory reads), Enter, click, overflow and leading zeroes verified.\n",code_reads);
     }
     static void internet(Shell& app,bool save) {
         app.snap_={};snapshot_data={};
         auto& m=app.main_;
-        CHECK(!app.config_.persistent && app.internet_ && input_text(app.code_).empty());
+        CHECK(!app.config_.persistent && app.internet_code_available_ && input_text(app.code_).empty());
         for(bool english:{false,true}) {
             app.config_.en=english;app.theme_=Theme::make(english);
             layout(app,m,830,570,english?L"en-home-min":L"ja-home-min",save);
@@ -244,22 +240,18 @@ struct NativeUiTests {
             app.command(Command::Listen,m);app.command(Command::Join,m);
             SendMessageW(app.code_,WM_PASTE,0,0);
             CHECK(code_reads==reads && !issued && attempts==4);
-            app.command(Command::ChooseLan,m);
             press(m,Command::Home);
-            CHECK(!issued && app.internet_ && app.page_==Page::Home);
+            CHECK(!issued && app.accepting_code() && app.page_==Page::Home);
         }
         app.page_=Page::Settings;layout(app,m,830,570,L"en-settings-min",save);
         app.page_=Page::Home;
         if(app.restricted_) {
             // Don't register a system hotkey in a fixture. The engine only records the requested path.
             app.hot_=true;
-            for(bool internet:{false,true}) {
-                app.command(internet?Command::ChooseInternet:Command::ChooseLan,m);
-                layout(app,m,830,570,internet?L"en-home-min":L"en-home-lan",save);
-                const auto before=issued;
-                press(m,Command::Listen);
-                CHECK(issued==before+1 && seen_internet==internet && !approved);
-            }
+            layout(app,m,830,570,L"en-home-min",save);
+            const auto before=issued;
+            press(m,Command::Listen);
+            CHECK(issued==before+1 && seen_internet && !approved);
             app.hot_=false;
         }
         snapshot_data={};
@@ -269,7 +261,12 @@ struct NativeUiTests {
         CHECK(app.state_name()==L"Preparing" && m.find(Command::Stop) && !m.find(Command::Join));
         snapshot_data.host=false;app.tick();CHECK(app.state_name()==L"Finding peer");
         snapshot_data.host=true;snapshot_data.state=State::Listening;
-        snapshot_data.wan_ready=true;snapshot_data.remaining_seconds=65;snapshot_data.code=L"0042";app.tick();
+        snapshot_data.remaining_seconds=65;snapshot_data.code=L"0042";app.tick();
+        // A code that did not originate from the Worker never reaches the edit or clipboard.
+        layout(app,m,830,570,L"en-no-legacy-code",false);
+        CHECK(!app.current_request_code() && input_text(app.out_code_).empty() && !m.find(Command::CopyCode)->enabled);
+        app.command(Command::CopyCode,m);CHECK(!code_writes);
+        snapshot_data.wan_ready=true;app.tick();app.notice_.clear();
         layout(app,m,830,570,L"en-code-ready",save);
         CHECK(input_text(app.out_code_)==L"0042" && app.current_request_code() && m.find(Command::CopyCode)->enabled);
         test_clipboard.clear();
@@ -300,7 +297,7 @@ struct NativeUiTests {
         snapshot_data.phase=ConnectPhase::Relay;app.tick();layout(app,m,830,570,L"en-relay",save);
         CHECK(app.state_name()==L"Trying relay" && !m.find(Command::Approve));
         snapshot_data.phase=ConnectPhase::Authenticating;app.tick();layout(app,m,830,570,L"en-securing",save);
-        CHECK(app.state_name()==L"Securing link" && !m.find(Command::Match));
+        CHECK(app.state_name()==L"Securing link" && !m.find(Command::Approve));
         snapshot_data={};snapshot_data.state=State::Error;
         const auto issued_before_error=issued;
         snapshot_data.direct_unavailable=true;app.last_host_=true;
@@ -316,44 +313,20 @@ struct NativeUiTests {
         CHECK(app.connection_error()==L"直接接続できません。別のネットワークでお試しください。");
         CHECK(input_text(app.code_).empty() && attempts==4);
         CHECK(app.show_connection_error());
-        app.command(Command::ChooseLan,m);CHECK(!app.show_connection_error());
-        app.command(Command::ChooseInternet,m);CHECK(app.show_connection_error());
-        snapshot_data={};snapshot_data.state=State::Verifying;snapshot_data.remaining_seconds=60;
-        snapshot_data.peer=L"Internet / TCP relay / DTLS";
-        constexpr wchar_t fingerprint[]=L"ABCD-EF01-2345-6789-0ACE-FF02-8963-0ABC";
-        snapshot_data.comparison=fingerprint;app.tick();
-        layout(app,m,830,570,L"ja-wan-compare",save);
-        CHECK(app.route_label(app.snap_.peer)==L"インターネット · 暗号化TCP中継");
-        CHECK(app.comparison_groups()==8 && !m.find(Command::Match)->enabled && !m.find(Command::Approve));
-        app.comparison_since_=GetTickCount64()-1500;
-        app.config_.en=true;app.theme_=Theme::make(true);
-        layout(app,m,830,570,L"en-wan-compare",save);
-        CHECK(m.find(Command::Match)->enabled);
-        snapshot_data.comparison.back()=L'F'; // Difference in the very last visible group.
-        app.command(Command::Match,m);CHECK(matched_count==1);
-        m.press=Command::Match;m.focus=Command::Match;app.tick();
-        CHECK(!app.can_match() && m.press==Command::None && m.focus==Command::None && m.actions.empty());
-        app.comparison_since_=GetTickCount64()-1500;
-        snapshot_data.host=true;app.command(Command::Match,m);CHECK(matched_count==1);
-        app.tick();CHECK(!app.can_match());
-        snapshot_data.remaining_seconds=0;app.tick();app.comparison_since_=GetTickCount64()-1500;
-        CHECK(!app.can_match());app.command(Command::Match,m);CHECK(matched_count==1);
-        snapshot_data.remaining_seconds=30;
-        for(const auto invalid:{L"",L"ABCD*EF01-2345-6789",L"ABCD-EF01-2345-6789",L"ABCD-EF01-2345-6789-0ACE-FF02-8963-0AB",
-                                L"ABCD-EF01-2345-6789-0ACE-FF02-8963-0ABG",L"ABCD-EF01-2345-6789-extra"}) {
-            snapshot_data.comparison=invalid;app.tick();app.comparison_since_=GetTickCount64()-1500;
-            CHECK(!app.can_match() && app.comparison_groups()==0);
-            app.command(Command::Match,m);CHECK(matched_count==1);
+        CHECK(app.route_label(L"Internet / TCP relay / DTLS")==L"インターネット · 暗号化TCP中継");
+        for(bool en:{false,true}) {
+            app.config_.en=en;app.theme_=Theme::make(en);
+            // No comparison control or silent consent, even in a stale legacy test state.
+            snapshot_data={};snapshot_data.state=State::Verifying;snapshot_data.remaining_seconds=60;
+            snapshot_data.peer=en?L"Internet / P2P / DTLS":L"LAN / P2P / DTLS";
+            app.tick();layout(app,m,830,570,en?L"en-incompatible":L"ja-incompatible",save);
+            CHECK(m.find(Command::Stop) && !m.find(Command::Approve) && !m.find(Command::Join));
+            for(const auto& action:m.actions)CHECK(!action.enabled || action.cmd==Command::Stop);
+            app.command(Command::Approve,m);CHECK(!approved);
         }
-        layout(app,m,830,570,L"en-malformed",save);
-        CHECK(!m.find(Command::Match)->enabled && m.find(Command::Stop)->enabled);
-        snapshot_data.comparison=fingerprint;app.tick();app.comparison_since_=GetTickCount64()-1500;
-        app.command(Command::Match,m);CHECK(matched_count==2 && approved==0);
-        app.tick();layout(app,m,954,640,L"en-wan-matched",save);
-        CHECK(!m.find(Command::Match)->enabled && !m.find(Command::Approve));
         snapshot_data={};snapshot_data.state=State::Waiting;snapshot_data.remaining_seconds=85;
         app.tick();layout(app,m,830,570,L"en-approval",save);
-        CHECK(m.find(Command::Stop)->enabled && !m.find(Command::Approve) && !m.find(Command::Match));
+        CHECK(m.find(Command::Stop)->enabled && !m.find(Command::Approve) && !m.find(Command::PermitAudio));
         snapshot_data={};app.tick();
         CHECK(approved==0 && attempts==4);
     }
@@ -616,6 +589,147 @@ struct NativeUiTests {
         app.mode_=Mode::View;app.snap_=snapshot;snapshot_data=engine_snapshot;
         app.notice_.clear();app.paint(m.hwnd);
     }
+    static void approval_and_audio(Shell& app,bool save) {
+        auto& m=app.main_;auto& h=app.hud_;
+        auto only_audio=[](const Permissions& p) {
+            return p.view && p.audio && !p.ink && !p.mouse && !p.keyboard && !p.clipboard;
+        };
+        // All devices, code handling and media are replaced by the memory backend.
+        // Never register a global hotkey from this test or open an audio endpoint.
+        app.hot_=false;snapshot_data={};app.tick();app.selected_=101;
+        app.command(Command::PermitAudio,m);CHECK(!app.grants_.audio);
+        const auto initial_controls=controls.size();
+        for(bool en:{false,true}) {
+            app.config_.en=en;app.theme_=Theme::make(en);
+            app.hot_=true;app.session_watch_=false;
+            snapshot_data={};snapshot_data.state=State::Pending;
+            snapshot_data.session=201;snapshot_data.host=true;snapshot_data.remaining_seconds=84;
+            snapshot_data.peer=en?L"Internet / P2P / DTLS":L"LAN / P2P / DTLS";
+            app.tick();
+            const auto before=approved,declines=denied,mutes=mute_calls;
+            CHECK(app.pending() && !app.grants_.audio && app.grants_.view && app.req_session_==201);
+            app.pending_since_=GetTickCount64();
+            app.command(Command::Approve,m);
+            CHECK(approved==before && !app.approval_sent_);
+            app.pending_since_=GetTickCount64()-1500;
+            layout(app,m,830,570,en?L"en-audio-consent":L"ja-audio-consent",save);
+            CHECK(m.find(Command::Approve)->enabled && m.find(Command::Deny)->enabled);
+            CHECK(!m.find(Command::PermitMouse)->enabled && !m.find(Command::PermitKeys)->enabled);
+            CHECK(m.find(Command::PermitAudio)->enabled &&
+                  m.find(Command::PermitAudio)->hint==(en?L"Share PC audio":L"PCの音声を共有"));
+            press(m,Command::PermitAudio);
+            CHECK(only_audio(app.grants_) && !snapshot_data.permissions.audio && approved==before);
+            layout(app,m,830,570,en?L"en-audio-opt-in":L"ja-audio-opt-in",save);
+            // An incoming replacement cannot reuse the toggle, dwell, or click.
+            ++snapshot_data.session;
+            app.command(Command::Approve,m);
+            CHECK(approved==before && !app.approval_sent_ && !app.grants_.audio &&
+                  app.req_session_==202 && !app.can_approve());
+            app.pending_since_=GetTickCount64()-1500;
+            app.command(Command::PermitAudio,m);CHECK(only_audio(app.grants_));
+            snapshot_data.remaining_seconds=0;app.tick();
+            layout(app,m,830,570,L"audio-expired",false);
+            CHECK(!m.find(Command::Approve)->enabled && !m.find(Command::PermitAudio)->enabled);
+            app.command(Command::Approve,m);CHECK(approved==before);
+            app.hot_=false;press(m,Command::Deny);
+            CHECK(denied==declines+1 && !app.grants_.audio && !app.pending() && !app.draining_);
+
+            app.hot_=app.session_watch_=true;
+            snapshot_data.state=State::Pending;snapshot_data.session=301;
+            snapshot_data.host=true;snapshot_data.remaining_seconds=80;
+            snapshot_data.peer=en?L"Internet / P2P / DTLS":L"LAN / P2P / DTLS";
+            app.tick();CHECK(!app.grants_.audio);
+            app.pending_since_=GetTickCount64()-1500;
+            layout(app,m,830,570,L"audio-new-request",false);
+            if(en)press(m,Command::PermitAudio); // Test both default and explicit opt-in.
+            CHECK(approved==before);
+            press(m,Command::Approve);
+            if(app.approval_sent_) {
+                CHECK(approved==before+1 && approved_permissions.view && approved_permissions.audio==en);
+                CHECK(!approved_permissions.keyboard && !approved_permissions.mouse &&
+                      !approved_permissions.ink && !approved_permissions.clipboard);
+                app.command(Command::Approve,m);app.command(Command::PermitAudio,m);
+                CHECK(approved==before+1 && app.grants_.audio==en);
+            } else {
+                // Unsupported display affinity must fail closed rather than grant.
+                CHECK(approved==before && !app.notice_.empty());
+                std::puts("Private desktop: protected host approval unavailable.");
+            }
+            app.approval_sent_=false;
+            app.snap_.state=State::Sharing;app.snap_.monitor=77;app.snap_.selected_id=101;
+            app.snap_.permissions={true,false,false,false,false,true};app.grants_=app.snap_.permissions;
+            snapshot_data=app.snap_;
+            layout(app,m,830,570,en?L"en-audio-active":L"ja-audio-active",save);
+            CHECK(!m.find(Command::Apply)->enabled && !m.find(Command::MuteAudio));
+            app.command(Command::MuteAudio,m);CHECK(mute_calls==mutes);
+            app.snap_.audio_failed=true;app.snap_.permissions.mouse=true;app.grants_=app.snap_.permissions;
+            layout(app,m,830,570,en?L"en-audio-error":L"ja-audio-error",save);
+            CHECK(!m.find(Command::Apply)->enabled && m.find(Command::Revoke)->enabled);
+            app.snap_=snapshot_data;app.grants_=snapshot_data.permissions;
+            layout(app,m,830,570,L"active-audio-reset",false);
+            for(bool folded:{false,true}) {
+                app.collapsed_=folded;
+                layout(app,h,folded?294:760,56,folded?L"audio-bar-collapsed":L"audio-bar",save);
+                CHECK(h.find(Command::Stop)->enabled && !h.find(Command::MuteAudio));
+                if(!folded)CHECK(h.find(Command::Revoke)->enabled);
+            }
+            app.collapsed_=false;
+            press(m,Command::PermitAudio);CHECK(!app.grants_.audio && snapshot_data.permissions.audio);
+            layout(app,m,830,570,L"audio-disable",false);CHECK(m.find(Command::Apply)->enabled);
+            press(m,Command::Apply);CHECK(!snapshot_data.permissions.audio && snapshot_data.permissions.view);
+            app.snap_=snapshot_data;app.grants_=app.snap_.permissions;
+            app.command(Command::PermitAudio,m);app.command(Command::Apply,m);
+            CHECK(only_audio(snapshot_data.permissions));
+            app.snap_=snapshot_data;app.grants_=app.snap_.permissions;
+            app.command(Command::Revoke,h);
+            CHECK(!snapshot_data.permissions.audio && !app.grants_.audio && snapshot_data.permissions.view);
+            app.snap_=snapshot_data;app.grants_=app.snap_.permissions;
+            app.command(Command::PermitAudio,m);app.command(Command::Apply,m);
+            app.snap_=snapshot_data;app.grants_=app.snap_.permissions;
+            app.staged_={720,30,VideoMode::Balanced};app.dialog_=Dialog::Quality;app.confirm();
+            CHECK(only_audio(snapshot_data.permissions));
+            app.snap_=snapshot_data;app.switch_id_=102;app.dialog_=Dialog::Switch;app.confirm();
+            CHECK(!snapshot_data.permissions.audio && !app.grants_.audio);
+            app.switching_=false;app.hot_=false;
+            snapshot_data={};snapshot_data.state=State::Viewing;
+            snapshot_data.session=401;snapshot_data.monitor=20;snapshot_data.permissions.view=true;
+            app.tick();const auto muted_before=mute_calls;
+            layout(app,m,830,570,L"audio-not-granted",false);
+            CHECK(!m.find(Command::PermitAudio) && !m.find(Command::MuteAudio));
+            app.command(Command::PermitAudio,m);app.command(Command::MuteAudio,m);
+            CHECK(!app.grants_.audio && mute_calls==muted_before);
+            snapshot_data.permissions.audio=true;app.tick();
+            for(bool folded:{false,true}) {
+                app.collapsed_=folded;
+                for(UINT w:{760u,829u,830u,873u,874u,954u,1040u}) {
+                    layout(app,m,w,570,en?L"en-audio-viewer":L"ja-audio-viewer",save && !folded && w==830);
+                    CHECK(m.find(Command::MuteAudio)->enabled && m.find(Command::Stop)->enabled);
+                    CHECK(!m.find(Command::PermitAudio) && m.find(Command::CaptureVisibility));
+                }
+            }
+            app.collapsed_=false;
+            layout(app,m,830,570,L"audio-mute",false);
+            ++snapshot_data.session;press(m,Command::MuteAudio);--snapshot_data.session;
+            ++snapshot_data.monitor;press(m,Command::MuteAudio);--snapshot_data.monitor;
+            snapshot_data.permissions.audio=false;press(m,Command::MuteAudio);snapshot_data.permissions.audio=true;
+            CHECK(mute_calls==muted_before);
+            press(m,Command::MuteAudio);
+            CHECK(mute_calls==muted_before+1 && snapshot_data.audio_muted && only_audio(snapshot_data.permissions));
+            app.tick();layout(app,m,830,570,en?L"en-audio-muted":L"ja-audio-muted",save);
+            CHECK(m.find(Command::MuteAudio)->hint==(en?L"Unmute shared audio":L"共有音声のミュートを解除"));
+            press(m,Command::MuteAudio);app.tick();
+            CHECK(!app.snap_.audio_muted && mute_calls==muted_before+2 && only_audio(snapshot_data.permissions));
+            app.notice_.clear();snapshot_data.audio_failed=true;app.tick();
+            CHECK(!app.notice_.empty() && app.viewer());
+            layout(app,m,830,570,L"audio-viewer-error",false);
+            CHECK(m.find(Command::MuteAudio)->hint.starts_with(en?L"Audio error":L"音声エラー"));
+            snapshot_data={};app.tick();CHECK(!app.grants_.audio && !app.snap_.audio_muted);
+            app.selected_=101;app.config_.quality={};
+        }
+        for(auto i=initial_controls;i<controls.size();++i)CHECK(controls[i].op==InputOp::Release);
+        std::printf("Worker UI: %u grants, %u declines, %u viewer mute changes (memory backend only).\n",
+                    approved,denied,mute_calls);
+    }
     static void host_clearance(Shell& app) {
         // Private test desktop only. Use real unowned HWNDs and fake grants;
         // never register a hotkey, inject input, switch desktops or capture.
@@ -808,7 +922,7 @@ struct NativeUiTests {
         CHECK(app.main_.hwnd && app.overlay_ && app.hud_.hwnd && app.menu_.hwnd);
         CHECK(!IsWindowVisible(app.overlay_) && !IsWindowVisible(app.hud_.hwnd) && !IsWindowVisible(app.menu_.hwnd));
         CHECK(!app.grants_.keyboard && !app.grants_.mouse && !app.grants_.ink && !app.grants_.clipboard);
-        CHECK(app.grants_.view);
+        CHECK(app.grants_.view && !app.grants_.audio);
         app.config_.en=false;app.theme_=Theme::make(false);
         app.config_.quality=Quality{};
         auto& m=app.main_;auto& h=app.hud_;
@@ -855,26 +969,14 @@ struct NativeUiTests {
         app.message(m.hwnd,WM_SIZE,SIZE_MINIMIZED,0);
         CHECK(!app.preview_);
         app.page_=Page::Home;app.snap_.state=State::Listening;app.snap_.remaining_seconds=65;
-        app.snap_.code=L"0042";app.snap_.wan_ready=true;
+        app.snap_.code=L"0042";app.snap_.wan_ready=true;app.snap_.host=true;
         layout(app,m,830,570,L"ja-listen",save);
-        app.snap_.state=State::Verifying;app.snap_.comparison=L"ABCD-EF01-2345-6789";app.snap_.peer=L"192.0.2.20";
-        snapshot_data=app.snap_;app.comparison_since_=GetTickCount64();
-        layout(app,m,830,570,L"ja-compare",save);
-        CHECK(!m.find(Command::Match)->enabled&&m.find(Command::Stop)&&!m.find(Command::Approve));
-        app.command(Command::Match,m);CHECK(matched_count==0);
-        app.comparison_since_=GetTickCount64()-1500;
-        app.config_.en=true;app.theme_=Theme::make(true);
-        layout(app,m,830,570,L"en-compare",save);
-        CHECK(m.find(Command::Match)->enabled);
-        snapshot_data.comparison=L"ABCD-EF01-2345-6780";
-        app.command(Command::Match,m);CHECK(matched_count==0);
-        snapshot_data=app.snap_;app.command(Command::Match,m);CHECK(matched_count==1);
-        app.snap_=snapshot_data;layout(app,m,830,570,L"en-compared",save);
-        CHECK(!m.find(Command::Match)->enabled&&!m.find(Command::Approve));
+        CHECK(m.find(Command::CopyCode)->enabled);
         internet(app,save);
         app.config_.en=false;app.theme_=Theme::make(false);
         app.snap_={};snapshot_data={};
-        app.snap_.state=State::Pending;app.snap_.peer=L"192.0.2.20";app.snap_.host=true;
+        app.snap_.state=State::Pending;app.snap_.peer=L"LAN / P2P / DTLS";app.snap_.host=true;
+        app.req_session_=app.snap_.session=72;
         app.snap_.remaining_seconds=85;app.pending_since_=GetTickCount64()-1500;
         app.hot_=true;app.session_watch_=true;
         layout(app,m,830,570,L"ja-consent",save);
@@ -944,7 +1046,7 @@ struct NativeUiTests {
         CHECK(app.switching_ && app.board_.empty());
         app.switching_=false;
         app.hot_=false;
-        app.snap_.state=State::Viewing;app.snap_.monitor=88;
+        app.snap_.state=State::Viewing;app.snap_.monitor=88;app.snap_.host=false;
         app.snap_.permissions={true,true,true,true,true};
         auto f=std::make_shared<Frame>();
         f->session=73;f->monitor=88;f->serial=1;f->width=320;f->height=180;
@@ -987,7 +1089,6 @@ struct NativeUiTests {
         app.snap_.state=State::Idle;app.snap_.frame.reset();app.theme_=Theme::make(true);
         layout(app,m,954,640,L"en-home",save);
         app.page_=Page::Settings;layout(app,m,830,570,L"en-settings",save);
-        app.dialog_=Dialog::Turn;layout(app,m,830,570,L"en-turn-dialog",save);app.dialog_=Dialog::None;
         app.command(Command::Mode,m);
         app.menu_.hover=2;
         menu_layout(app,L"en-menu-mode",save);
@@ -1039,23 +1140,22 @@ struct NativeUiTests {
         }
         std::printf("Private desktop: real D2D window rendered=%u, WDA readback=%s (not a capture test)\n",
            rendered_count,affinity?"yes":"not available");
+        approval_and_audio(app,save);
         host_clearance(app);
         external_capture(app,save);
         // A build without a usable Internet endpoint must never silently switch
-        // modes. Local requests are still available after explicit selection.
+        // to legacy LAN matching. Both actions must stay blocked.
         app.snap_={};snapshot_data={};app.page_=Page::Home;app.dialog_=Dialog::None;
-        app.draining_=app.switching_=false;app.internet_=true;app.internet_code_available_=false;
+        app.draining_=app.switching_=false;app.notice_.clear();app.internet_code_available_=false;
         app.selected_=101;
         layout(app,m,830,570,L"en-code-unavailable",save);
-        CHECK(!m.find(Command::Listen)->enabled && !m.find(Command::Join)->enabled && m.find(Command::ChooseLan)->enabled);
+        CHECK(!m.find(Command::Listen)->enabled && !m.find(Command::Join)->enabled && !app.accepting_code());
         const auto last_issued=issued,last_attempts=attempts,last_reads=code_reads;
         app.command(Command::Listen,m);
         SetWindowTextW(app.code_,L"1234");app.command(Command::Join,m);
         SendMessageW(app.code_,WM_PASTE,0,0);
         CHECK(issued==last_issued && attempts==last_attempts && code_reads==last_reads);
-        press(m,Command::ChooseLan);
-        layout(app,m,830,570,L"en-code-local-only",false);
-        CHECK(!app.internet_ && m.find(Command::Listen)->enabled && m.find(Command::Join)->enabled && input_text(app.code_).empty());
+        CHECK(!(GetWindowLongPtrW(app.code_,GWL_STYLE)&WS_VISIBLE));
         app.dispose();CHECK(disconnects==1);
     }
 };

@@ -1,8 +1,8 @@
-// Production Engine integration test. Both peers are process-local, use
+// Loopback Engine integration test. Both peers are process-local, use
 // 127.0.0.1 only, and never approve sharing, preview, or issue device input.
 // Verifies 4-digit pairing goes directly to explicit host consent (Pending/Waiting)
 // with zero permissions, media, ink, or clipboard before approval.
-#include "app/api.h"
+#include "tests/engine_fixture.h"
 #include "capture/device.h"
 #include "signaling/rendezvous.h"
 #include <algorithm>
@@ -47,7 +47,7 @@ bool closed(State state) { return state == State::Idle || state == State::Error;
 Snapshot observe(Engine& endpoint) {
     auto s = endpoint.snapshot();
     const auto& p = s.permissions;
-    require(!p.view && !p.ink && !p.mouse && !p.keyboard && !p.clipboard,
+    require(!p.view && !p.ink && !p.mouse && !p.keyboard && !p.clipboard && !p.audio,
             "an unapproved peer received permissions");
     require(s.state != State::Sharing && s.state != State::Viewing &&
             !s.monitor && !s.selected_id && !s.frame && !s.video_width && !s.video_height,
@@ -94,7 +94,7 @@ std::wstring reach_pending(Engine& host, Engine& guest) {
 }
 
 void expiry() {
-    Engine host, guest;
+    auto host=EngineLoopbackFixture::make(), guest=EngineLoopbackFixture::make();
     (void)reach_pending(host, guest);
     const auto start = Clock::now();
     bool done = false;
@@ -112,7 +112,7 @@ void expiry() {
 }
 
 void exercise() {
-    Engine host, guest;
+    auto host=EngineLoopbackFixture::make(), guest=EngineLoopbackFixture::make();
     std::wstring previous;
     for (unsigned round = 0; round != 3; ++round) {
         const auto digits = reach_pending(host, guest);

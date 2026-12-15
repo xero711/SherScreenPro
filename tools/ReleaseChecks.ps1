@@ -4,6 +4,8 @@ function Get-OfflineCases {
     # The name alone is not enough: validate binary and argument vector before running.
     # No manual probes (public broker, live adapters, capture or OS input) belong here.
     return [ordered]@{
+        audio_synthetic='audio_test'
+        broker_lan_contract='broker_lan_test'
         annotation='annotation_test'
         input_policy='input_policy_test'
         peer_batch='peer_batch_test'
@@ -37,11 +39,13 @@ function Assert-OfflinePlan($Plan, [string]$Build, [string]$Config, $Cases) {
         $key=$test.name
         if ($key -cnotin $Cases.Keys -or $seen.ContainsKey($key)) { throw "Unreviewed or duplicate test: $key" }
         if (!$test.PSObject.Properties['command'] -or !$test.command.Count) { throw "No executable for $key. Build $Config first." }
-        if ($key -ceq 'broker_retry_loopback') {
+        if ($key -cin @('broker_retry_loopback','broker_pairing_loopback')) {
             $target=(Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $fixture=if ($key -ceq 'broker_retry_loopback') { 'native-retry.mjs' } else { 'native-pair.mjs' }
+            $binary=if ($key -ceq 'broker_retry_loopback') { 'broker_retry_test.exe' } else { 'broker_pairing_test.exe' }
             $argv=@($target,'--disable-warning=ExperimentalWarning',
-                (Join-Path (Split-Path -Parent $PSScriptRoot) 'broker/test/native-retry.mjs'),
-                (Join-Path $Build $Config 'broker_retry_test.exe'))
+                (Join-Path (Split-Path -Parent $PSScriptRoot) ('broker/test/'+$fixture)),
+                (Join-Path $Build $Config $binary))
         } else {
             $argv=$Cases[$key].Split(' ')
             $target=Join-Path $Build $Config ($argv[0]+'.exe')
@@ -50,7 +54,7 @@ function Assert-OfflinePlan($Plan, [string]$Build, [string]$Config, $Cases) {
             throw "Unexpected test command: $key"
         }
         for ($i=1;$i -lt $argv.Count;$i++) {
-            if ($key -ceq 'broker_retry_loopback' -and $i -ge 2) {
+            if ($key -cin @('broker_retry_loopback','broker_pairing_loopback') -and $i -ge 2) {
                 if ([IO.Path]::GetFullPath($test.command[$i]) -ine $argv[$i]) { throw "Unexpected loopback fixture: $key" }
                 continue
             }

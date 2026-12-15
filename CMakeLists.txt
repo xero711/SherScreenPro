@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SherScreenPro VERSION 1.0.2 LANGUAGES CXX)
+project(SherScreenPro VERSION 1.0.3 LANGUAGES CXX)
 if (NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use MSVC x64 on Windows")
 endif()
@@ -58,7 +58,7 @@ add_test(NAME peer_batch COMMAND peer_batch_test)
 set(SHER_BROKER_ORIGIN "https://sherscreenpro-rendezvous.g026g1048.workers.dev" CACHE STRING "Pinned v5 signaling HTTPS origin")
 set(SHER_BROKER_UNTIL "0" CACHE STRING "Broker expiry unix timestamp (0 = permanent)")
 target_sources(transport PRIVATE src/signaling/rendezvous.cpp src/signaling/wan.cpp src/signaling/pairing.cpp
-  src/signaling/wan_code.cpp src/signaling/broker.cpp)
+  src/signaling/wan_code.cpp src/signaling/broker.cpp src/signaling/broker_lan.cpp)
 target_compile_definitions(transport PRIVATE SHER_BROKER_ORIGIN="${SHER_BROKER_ORIGIN}" SHER_BROKER_UNTIL=${SHER_BROKER_UNTIL}ULL)
 target_link_libraries(transport PUBLIC winhttp crypt32 advapi32)
 add_executable(rendezvous_test tests/rendezvous_test.cpp)
@@ -76,8 +76,21 @@ add_executable(invite_contract_test tests/security_review/invite_contract.cpp)
 target_link_libraries(invite_contract_test PRIVATE transport)
 copy_rtc(invite_contract_test)
 add_test(NAME invite_contract COMMAND invite_contract_test)
+add_library(sher_audio STATIC src/audio/audio.cpp)
+target_link_libraries(sher_audio PUBLIC ole32 uuid)
+add_executable(audio_test tests/audio/audio_test.cpp)
+target_link_libraries(audio_test PRIVATE sher_audio)
+add_test(NAME audio_synthetic COMMAND audio_test)
+set_tests_properties(audio_synthetic PROPERTIES TIMEOUT 20)
+
+add_executable(broker_lan_test tests/broker_lan_test.cpp)
+target_link_libraries(broker_lan_test PRIVATE transport)
+copy_rtc(broker_lan_test)
+add_test(NAME broker_lan_contract COMMAND broker_lan_test)
+set_tests_properties(broker_lan_contract PROPERTIES TIMEOUT 15)
+
 add_library(engine STATIC src/app/engine.cpp src/app/pipeline.cpp src/app/session.cpp src/input/guard.cpp src/diagnostics/gpu.cpp)
-target_link_libraries(engine PUBLIC transport media protocol user32 advapi32 dwmapi psapi pdh winmm)
+target_link_libraries(engine PUBLIC sher_audio transport media protocol user32 advapi32 dwmapi psapi pdh winmm)
 
 add_library(shell STATIC src/ui/paint.cpp src/ui/menu.cpp src/ui/shell.cpp src/ui/input.cpp src/ui/actions.cpp src/ui/views.cpp src/overlay/layer.cpp src/annotation/model.cpp)
 target_link_libraries(shell PUBLIC comctl32 comdlg32 dwmapi d2d1 dwrite user32 gdi32 shell32 ole32 imm32 wtsapi32 windowscodecs uxtheme shcore advapi32)
@@ -175,4 +188,22 @@ if(SHER_NODE_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/broker/test/nati
   add_test(NAME broker_retry_loopback COMMAND "${SHER_NODE_EXECUTABLE}" --disable-warning=ExperimentalWarning
     "${CMAKE_CURRENT_SOURCE_DIR}/broker/test/native-retry.mjs" "$<TARGET_FILE:broker_retry_test>")
   set_tests_properties(broker_retry_loopback PROPERTIES TIMEOUT 35 SKIP_RETURN_CODE 77)
+endif()
+
+# Dedicated loopback v5 build: no STUN, DNS, user adapters or external origin.
+# Keep its object files entirely separate from the shipping transport.
+if(SHER_NODE_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/broker/test/native-pair.mjs")
+  get_target_property(broker_fixture_transport_sources transport SOURCES)
+  get_target_property(broker_fixture_transport_deps transport LINK_LIBRARIES)
+  get_target_property(broker_fixture_engine_sources engine SOURCES)
+  get_target_property(broker_fixture_engine_deps engine LINK_LIBRARIES)
+  list(REMOVE_ITEM broker_fixture_engine_deps transport)
+  add_executable(broker_pairing_test tests/broker_pairing_test.cpp
+    ${broker_fixture_transport_sources} ${broker_fixture_engine_sources})
+  target_compile_definitions(broker_pairing_test PRIVATE SHER_BROKER_LOOPBACK_TEST)
+  target_link_libraries(broker_pairing_test PRIVATE ${broker_fixture_transport_deps} ${broker_fixture_engine_deps})
+  copy_rtc(broker_pairing_test)
+  add_test(NAME broker_pairing_loopback COMMAND "${SHER_NODE_EXECUTABLE}" --disable-warning=ExperimentalWarning
+    "${CMAKE_CURRENT_SOURCE_DIR}/broker/test/native-pair.mjs" "$<TARGET_FILE:broker_pairing_test>")
+  set_tests_properties(broker_pairing_loopback PROPERTIES TIMEOUT 60 RESOURCE_LOCK "lan_socket;gpu_media" SKIP_RETURN_CODE 77)
 endif()

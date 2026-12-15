@@ -27,7 +27,7 @@ struct PeerState {
     void nudge(){{std::lock_guard g(lock);poke=true;}wake.notify_all();}
     void fail(){signal(broken);}
     void accept(Lane lane,const char* raw,int n) {
-        if(n<1||n>int(message_limit)||(lane==Lane::Position&&n>256)){fail();return;}
+        if(n<1||n>int(message_limit)||(lane==Lane::Position&&n>256)||(lane==Lane::Audio&&n>1024)){fail();return;}
         auto i=static_cast<size_t>(lane);
         auto t=micros();
         std::unique_lock guard(lock);
@@ -35,6 +35,12 @@ struct PeerState {
         // The channel is unordered. Keep a tiny burst so an older arrival
         // cannot replace the newest one before Link checks scoped sequences.
         if(lane==Lane::Position&&q.size()>=4u) {queued-=q.front().data.size();q.pop_front();}
+        // Limit real-time audio to 30 ms. Under memory pressure drop it
+        // instead of evicting a video slice or blocking control traffic.
+        if(lane==Lane::Audio){
+            if(q.size()>=6u){queued-=q.front().data.size();q.pop_front();}
+            if(queued+size_t(n)>inbox_bytes_limit)return;
+        }
         // A busy session thread costs old video, not the session: make room by
         // dropping the oldest video slices (the viewer then asks for a keyframe),
         // whichever lane the new message is for.
@@ -91,7 +97,8 @@ void RTC_API unsupported_track(int id,int track,void*) noexcept {
     rtcDeleteTrack(track);
 }
 void checked(int rc,const char* what){demand(rc>=0,what);}
-constexpr std::array names{"session","cursor","input","ink","h264","health"};
+constexpr std::array names{"session","cursor","input","ink","h264","health","pcm48"};
+static_assert(names.size()==lanes);
 std::atomic<bool> sctp_tuned{};
 }
 void tune_sctp(int profile){
@@ -118,12 +125,16 @@ Peer::Peer(const std::string& bind,Route path)
     static std::once_flag once;
     std::call_once(once,[]{rtcInitLogger(RTC_LOG_NONE,nullptr);if(!sctp_tuned)tune_sctp();started=true;});
     demand(wan_||!bind.empty(),"explicit LAN interface required");
-    std::vector<std::string> owned_servers;
-    std::vector<const char*> server_ptrs;
     rtcConfiguration config{};
     config.disableAutoNegotiation=true;
     config.certificateType=RTC_CERTIFICATE_ECDSA;
     config.maxMessageSize=int(message_limit);config.mtu=1200;
+#ifdef SHER_BROKER_LOOPBACK_TEST
+    demand(!custom_broker_&&(wan_?bind.empty():bind=="127.0.0.1"),"fixture must use loopback");
+    config.bindAddress="127.0.0.1"; // No production STUN, relay or local adapter.
+#else
+    std::vector<std::string> owned_servers;
+    std::vector<const char*> server_ptrs;
     if(wan_){
         owned_servers.emplace_back("stun:stun.cloudflare.com:3478");
         owned_servers.emplace_back("stun:stun.l.google.com:19302");
@@ -140,6 +151,7 @@ Peer::Peer(const std::string& bind,Route path)
         config.iceServersCount=static_cast<int>(server_ptrs.size());
     }
     else config.bindAddress=bind.c_str(); // LAN never uses STUN.
+#endif
     config.disableFingerprintVerification=false;
     try{
         pc_=rtcCreatePeerConnection(&config);checked(pc_,"WebRTC creation");
@@ -152,7 +164,7 @@ Peer::Peer(const std::string& bind,Route path)
             const Lane lane=static_cast<Lane>(i);
             rtcDataChannelInit init{};
             init.protocol="sher/2";init.negotiated=true;init.manualStream=true;init.stream=i;
-            if(lane==Lane::Position||lane==Lane::Health) {
+            if(lane==Lane::Position||lane==Lane::Health||lane==Lane::Audio) {
                 // Health pings are never retransmitted: a late resend would look
                 // like a queue to the rate control (10 per second, one may be lost).
                 init.reliability.unordered=true;init.reliability.unreliable=true;
@@ -240,20 +252,124 @@ void Peer::remote(bool offer,const std::string& sdp,const std::string& expectedI
     demand(lan::description(sdp,expectedIp),"invalid remote ICE route");
     checked(rtcSetRemoteDescription(pc_,sdp.c_str(),offer?"offer":"answer"),"WebRTC remote description");
 }
+namespace {
+#ifdef SHER_BROKER_LOOPBACK_TEST
+constexpr bool fixtureBroker=true;
+#else
+constexpr bool fixtureBroker=false;
+#endif
+
+// The RTC library can canonicalize SDP and learn additional ICE candidates.
+// Compare the role, DTLS identity and both ICE credentials, not its formatting.
+std::string_view single_attribute(std::string_view description,std::string_view attribute)noexcept{
+    auto start=description.find(attribute);
+    if(start==description.npos)return {};
+    start+=attribute.size();
+    const auto end=description.find("\r\n",start);
+    if(end==description.npos||description.find(attribute,start)!=description.npos)return {};
+    return description.substr(start,end-start);
+}
+struct RtcDescription final {
+    std::string value;
+    RtcDescription(int pc,bool local):value(35001,'\0'){
+        const auto n=local?rtcGetLocalDescription(pc,value.data(),int(value.size())):
+                           rtcGetRemoteDescription(pc,value.data(),int(value.size()));
+        if(n<=0||size_t(n)>value.size()){
+            SecureZeroMemory(value.data(),value.size());value.clear();
+        }else value.resize(std::strlen(value.c_str()));
+    }
+    ~RtcDescription(){if(!value.empty())SecureZeroMemory(value.data(),value.size());}
+    RtcDescription(const RtcDescription&)=delete;
+    RtcDescription& operator=(const RtcDescription&)=delete;
+    bool matches(std::string_view wire)const noexcept{
+        for(auto key:{"\r\na=fingerprint:sha-256 ","\r\na=ice-ufrag:","\r\na=ice-pwd:"}){
+            const auto actual=single_attribute(value,key);
+            if(actual.empty()||actual!=single_attribute(wire,key))return false;
+        }
+        return true;
+    }
+    bool has_host(std::string_view ip,std::string_view port)const{
+        std::string_view text=value;
+        while(!text.empty()){
+            const auto cut=text.find("\r\n");
+            if(cut==text.npos)break;
+            if(lan::candidate(text.substr(0,cut),ip,port))return true;
+            text.remove_prefix(cut+2);
+        }
+        return false;
+    }
+};
+}
 void Peer::remote_wan(bool offer,const std::string& sdp){
-    // The pinned broker must never enable a relay, even if a TURN URL was
-    // previously configured for an independent self-hosted origin.
-    demand(wan_&&(custom_broker_?wan::internet_description(sdp,offer,false,true):
-                                 wan::description(sdp,offer)),"invalid Internet ICE route");
+    // Exactly one peer SDP. Neither a later route hint nor a prior TURN
+    // configuration is allowed to replace the expected DTLS identity.
+    demand(wan_&&!broker_remote_set_&&(custom_broker_?wan::internet_description(sdp,offer,false,true):
+                                 wan::description(sdp,offer,fixtureBroker)),"invalid Internet ICE route");
+#ifdef SHER_BROKER_LOOPBACK_TEST
+    // Only the loopback-only test binary contains this negative-path control.
+    // Simulate a router that cannot loop traffic back via the advertised IP.
+    // A data channel can then open only by adding the scoped local ICE hint.
+    if(GetEnvironmentVariableW(L"SHER_FIXTURE_NO_HAIRPIN",nullptr,0)){
+        auto noRoute=sdp.substr(0,sdp.find("a=candidate:"));
+        checked(rtcSetRemoteDescription(pc_,noRoute.c_str(),offer?"offer":"answer"),"fixture remote description");
+        SecureZeroMemory(noRoute.data(),noRoute.size());
+    }else
+#endif
     checked(rtcSetRemoteDescription(pc_,sdp.c_str(),offer?"offer":"answer"),"WebRTC remote description");
+    broker_remote_set_=true;
+}
+bool Peer::add_broker_lan(std::string here,unsigned prefix,uint16_t herePort,
+                          std::string there,uint16_t therePort){
+    uint32_t self{},other{};
+    if(!wan_||custom_broker_||has_relay_||!broker_remote_set_||broker_binding_started_||
+       !lan_here_.empty()||failed()||herePort<1024||therePort<1024||
+       !wan::detail::ipv4(here,self)||!wan::detail::ipv4(there,other))return false;
+    if constexpr(fixtureBroker){
+        if(self!=0x7f000001u||other!=self||herePort==therePort)return false;
+    }else{
+        if(!wan::detail::private_ipv4_addr(self)||!wan::detail::private_ipv4_addr(other)||
+           !lan::subnet(self,other,prefix))return false;
+    }
+    const auto localPort=std::to_string(herePort),remotePort=std::to_string(therePort);
+    if(!RtcDescription(pc_,true).has_host(here,localPort))return false;
+    // Wire v5 foundations are 1..4. Do not accept an arbitrary candidate
+    // string, a hostname, or a peer-supplied third-party destination.
+    const auto candidate="a=candidate:5 1 UDP 2114977791 "+there+" "+remotePort+" typ host";
+    if(!lan::candidate(candidate,there,remotePort)||rtcAddRemoteCandidate(pc_,candidate.c_str(),"0")<0)return false;
+    lan_here_=std::move(here);lan_there_=std::move(there);
+    broker_here_port_=localPort;broker_there_port_=remotePort;
+    return true;
+}
+bool Peer::selected_broker_lan(std::string_view local,std::string_view remote)const{
+    return !lan_here_.empty()&&!broker_here_port_.empty()&&!broker_there_port_.empty()&&
+           lan::candidate(local,lan_here_,broker_here_port_,true)&&
+           lan::candidate(remote,lan_there_,broker_there_port_,true);
+}
+bool Peer::begin_broker_binding(bool host,std::string_view offer,std::string_view answer){
+    if(!wan_||custom_broker_||has_relay_||!broker_remote_set_||broker_binding_started_)return false;
+    broker_binding_started_=true;
+    if(!ready()||!direct_wan()||!wan::description(offer,true,fixtureBroker)||
+       !wan::description(answer,false,fixtureBroker))return false;
+    char local[16]{},remote[16]{};
+    if(rtcGetLocalDescriptionType(pc_,local,sizeof(local))<0||rtcGetRemoteDescriptionType(pc_,remote,sizeof(remote))<0||
+       std::string_view(local)!=(host?"offer":"answer")||std::string_view(remote)!=(host?"answer":"offer"))return false;
+    // rtcIsOpen on the negotiated channels is only reached after the stack
+    // has verified the remote DTLS certificate against this exact SDP pin.
+    return RtcDescription(pc_,true).matches(host?offer:answer)&&
+           RtcDescription(pc_,false).matches(host?answer:offer);
 }
 bool Peer::direct_wan()const{
     char a[1024]{},b[1024]{};
-    if(!wan_||rtcGetSelectedCandidatePair(pc_,a,sizeof(a),b,sizeof(b))<0)return false;
-    // Selected candidates can be peer-reflexive and have stack-specific
-    // extensions. Validate the selected pair, not the wire SDP grammar.
-    if(!custom_broker_&&std::string_view(a).find(" typ relay")!=std::string_view::npos)return false;
-    return wan::internet_selected_candidate(b,false,custom_broker_);
+    if(!wan_||failed()||rtcGetSelectedCandidatePair(pc_,a,sizeof(a),b,sizeof(b))<0)return false;
+    if(custom_broker_)return wan::internet_selected_candidate(b,false,true);
+    if(std::string_view(a).find(" typ relay")!=std::string_view::npos)return false;
+    if(selected_broker_lan(a,b))return true;
+#ifdef SHER_BROKER_LOOPBACK_TEST
+    return !GetEnvironmentVariableW(L"SHER_FIXTURE_NO_HAIRPIN",nullptr,0)&&wan::direct_candidate(b,true);
+#else
+    // The public service never supplies private candidates or enables TURN.
+    return wan::internet_selected_candidate(b,false,false);
+#endif
 }
 bool Peer::ready()const{return !failed()&&std::all_of(channels_.begin(),channels_.end(),[](int c){return rtcIsOpen(c);});}
 bool Peer::wait_ready(std::stop_token stop,unsigned ms)const{
@@ -267,9 +383,12 @@ bool Peer::send(Lane lane,std::span<const uint8_t> data){
     if(!rtcIsOpen(dc))return false;
     // Pointer positions and pings are worthless once stale: never queue more
     // than a little of them (they would also read as a false RTT spike).
-    const bool lossy=lane==Lane::Position||lane==Lane::Health;
+    const bool lossy=lane==Lane::Position||lane==Lane::Health||lane==Lane::Audio;
     const size_t limit=lane==Lane::Video?3*1024*1024:lossy?16*1024:512*1024;
-    if(buffered(lane)>limit)return false;
+    const size_t waiting=buffered(lane);
+    if(waiting>limit)return false;
+    // No retransmission of old samples. At most four 5 ms chunks unsent.
+    if(lane==Lane::Audio&&(data.size()>1024||waiting>4096-data.size()))return false;
     int r=rtcSendMessage(dc,reinterpret_cast<const char*>(data.data()),int(data.size()));
     if(r<0){if(!lossy)state_->fail();return false;}
     return true;
@@ -318,6 +437,11 @@ std::wstring Peer::route()const{
 #ifdef SHER_LOOPBACK_BRIDGE_TEST
     if(relay_)return L"Internet / TCP relay / DTLS";
 #endif
+    if(wan_&&!lan_here_.empty()){
+        char a[1024]{},b[1024]{};
+        if(rtcGetSelectedCandidatePair(pc_,a,sizeof(a),b,sizeof(b))>=0&&selected_broker_lan(a,b))
+            return L"LAN / P2P / DTLS";
+    }
     if(wan_)return video_relay()?L"Internet / Relay / DTLS":L"Internet / P2P / DTLS";
     return L"LAN / P2P / DTLS";
 }

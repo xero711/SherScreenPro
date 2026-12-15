@@ -24,7 +24,7 @@ DWORD read_dword(const wchar_t* path,const wchar_t* name,DWORD fallback) {
 }
 bool changed_grants(Permissions a, Permissions b) {
     return a.view!=b.view || a.ink!=b.ink || a.mouse!=b.mouse ||
-           a.keyboard!=b.keyboard || a.clipboard!=b.clipboard;
+           a.keyboard!=b.keyboard || a.clipboard!=b.clipboard || a.audio!=b.audio;
 }
 bool equal_quality(Quality a,Quality b) {
     return a.fps==b.fps && a.height==b.height && a.mode==b.mode;
@@ -42,58 +42,6 @@ void Config::load() {
     quality.height=(h==480 || h==720 || h==1080 || h==1440)?static_cast<int>(h):0;
     quality.fps=checked_fps(read_dword(config_key,L"FPS",Quality{}.fps));
     quality.mode=static_cast<VideoMode>(std::min(3ul,read_dword(config_key,L"Mode",0)));
-    wchar_t buf[1024]{};
-    DWORD bytes=sizeof(buf);
-    if(RegGetValueW(HKEY_CURRENT_USER,config_key,L"TurnUrl",RRF_RT_REG_SZ,nullptr,buf,&bytes)==ERROR_SUCCESS &&
-       bytes>=sizeof(wchar_t)) {
-        buf[std::size(buf)-1]=L'\0';
-        turn_url=buf;
-    }else turn_url.clear();
-}
-bool Config::save_turn(std::wstring_view raw) {
-    if(!persistent)return false;
-    while(!raw.empty() && (raw.front()==L' ' || raw.front()==L'\t' || raw.front()==L'\r' || raw.front()==L'\n'))
-        raw.remove_prefix(1);
-    while(!raw.empty() && (raw.back()==L' ' || raw.back()==L'\t' || raw.back()==L'\r' || raw.back()==L'\n'))
-        raw.remove_suffix(1);
-    if(raw.size()>960)return false;
-    std::wstring cleaned;
-    if(!raw.empty()) {
-        std::wstring_view rest=raw;
-        unsigned count=0;
-        while(!rest.empty()) {
-            const auto sep=rest.find_first_of(L";\r\n");
-            auto item=rest.substr(0,sep);
-            while(!item.empty() && (item.front()==L' ' || item.front()==L'\t')) item.remove_prefix(1);
-            while(!item.empty() && (item.back()==L' ' || item.back()==L'\t')) item.remove_suffix(1);
-            if(!item.empty()) {
-                if(++count>4 || item.size()<9 || item.size()>512)return false;
-                for(wchar_t ch:item) if(ch<=32 || ch>=127 || ch==L'\\' || ch==L'#')return false;
-                const bool ok_turn=item.size()>=5 && _wcsnicmp(item.data(),L"turn:",5)==0;
-                const bool ok_turns=item.size()>=6 && _wcsnicmp(item.data(),L"turns:",6)==0;
-                if(!ok_turn && !ok_turns)return false;
-                if(!cleaned.empty()) cleaned+=L';';
-                cleaned.append(item);
-            }
-            if(sep==rest.npos)break;
-            rest.remove_prefix(sep+1);
-        }
-        if(cleaned.empty())return false;
-    }
-    HKEY k{};
-    if(RegCreateKeyExW(HKEY_CURRENT_USER,config_key,0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)!=ERROR_SUCCESS)
-        return false;
-    bool ok=false;
-    if(cleaned.empty()) {
-        const auto rc=RegDeleteValueW(k,L"TurnUrl");
-        ok=(rc==ERROR_SUCCESS || rc==ERROR_FILE_NOT_FOUND);
-    }else {
-        const DWORD bytes=static_cast<DWORD>((cleaned.size()+1)*sizeof(wchar_t));
-        ok=RegSetValueExW(k,L"TurnUrl",0,REG_SZ,reinterpret_cast<const BYTE*>(cleaned.c_str()),bytes)==ERROR_SUCCESS;
-    }
-    RegCloseKey(k);
-    if(ok) turn_url=std::move(cleaned);
-    return ok;
 }
 void Config::save() const {
     if(!persistent)return;
@@ -317,7 +265,9 @@ void Shell::appearance() {
 void Shell::edit_rect(HWND h,Rect r,bool show) {
     if(!h) return;
     if(!show) {
-        if(IsWindowVisible(h)) {
+        // IsWindowVisible() also tests ancestors. Hide the child itself even
+        // while its parent is hidden, so a stale code cannot reappear on restore.
+        if(GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE) {
             if(GetFocus()==h)SetFocus(main_.hwnd);
             ShowWindow(h,SW_HIDE);
         }
@@ -358,7 +308,7 @@ void Shell::update_edits() {
     if(!home || !request_code_ready())
         edit_rect(out_code_,{},false);
 
-    if(dialog_!=Dialog::Text && dialog_!=Dialog::Type && dialog_!=Dialog::Turn)edit_rect(entry_,{},false);
+    if(dialog_!=Dialog::Text && dialog_!=Dialog::Type)edit_rect(entry_,{},false);
 }
 void Shell::repaint() {main_.invalidate(); hud_.invalidate();}
 void Shell::notify(std::wstring_view s) {
@@ -370,7 +320,7 @@ void Shell::disconnect_hotkey(bool on) {
     else {UnregisterHotKey(main_.hwnd,escape_id);hot_=false;}
     engine_.set_hud(hud_.hwnd,hot_);
 }
-void Shell::reset_grants() {grants_={true,false,false,false,false};}
+void Shell::reset_grants() {grants_={true,false,false,false,false,false};}
 void Shell::revoke() {
     reset_grants();
     if(host()) engine_.set_permissions(grants_);
@@ -571,14 +521,9 @@ void Shell::transition(const Snapshot& old) {
         hud_.focus=Command::None;main_.press=Command::None;hud_.press=Command::None;
         reset_grants();
     };
-    if(snap_.state!=old.state) {
+    if(snap_.state!=old.state || (pending() && (new_scope || old.peer!=snap_.peer || old.host!=snap_.host))) {
         close_menu(); // stale choices are not valid after a peer or role transition.
         clear_ui();
-        if(verifying()){
-            comparison_since_=GetTickCount64();
-            if(IsIconic(main_.hwnd))ShowWindow(main_.hwnd,SW_RESTORE);
-            FLASHWINFO fw{sizeof(fw),main_.hwnd,FLASHW_TRAY,3,0};FlashWindowEx(&fw);
-        }
         if(pending()) {
             req_session_=snap_.session;pending_since_=GetTickCount64();
             disconnect_hotkey(true);
@@ -618,6 +563,8 @@ void Shell::transition(const Snapshot& old) {
         mode_=Mode::View;overlay_dirty_=true;
         clear_viewport();retry_since_=0;display_paused_=false;main_.paint.clear_video();
         incoming_clip_.clear();dialog_=Dialog::None;SetWindowTextW(entry_,L"");
+        // Staged grants, especially system sound, never carry across a display change.
+        if(host())grants_=snap_.permissions;
         if(host() && snap_.selected_id) {
             selected_=snap_.selected_id;switching_=false;
             if(const auto* m=monitor(selected_); !m || !EqualRect(&m->bounds,&host_rect_)) {
@@ -664,7 +611,8 @@ void Shell::tick() {
     Snapshot old=std::move(snap_);
     snap_=engine_.snapshot();
     const bool changed=old.state!=snap_.state || old.session!=snap_.session ||
-        old.monitor!=snap_.monitor || changed_grants(old.permissions,snap_.permissions);
+        old.monitor!=snap_.monitor || changed_grants(old.permissions,snap_.permissions) ||
+        (pending() && (old.peer!=snap_.peer || old.host!=snap_.host));
     if(!live() && !pending())draining_=false;
     if(changed)transition(old);
     if(capture_blocked_) {in_tick_=false;return;}
@@ -677,17 +625,16 @@ void Shell::tick() {
         if(dialog_==Dialog::Quality)dialog(Dialog::None);
         main_.invalidate();
     }
-    if(verifying() && old.state==State::Verifying &&
-       (old.comparison!=snap_.comparison || old.peer!=snap_.peer || old.host!=snap_.host ||
-        old.session!=snap_.session || old.monitor!=snap_.monitor)) {
-        // A changed candidate cannot inherit a press, focus or dwell time from the last one.
-        comparison_since_=now;
-        main_.actions.clear();main_.focus=Command::None;main_.press=Command::None;
-        main_.invalidate();
+    if(can_approve()) {
+        if(const auto* a=main_.find(Command::Approve);a && !a->enabled)main_.invalidate();
     }
-    if(verifying() && can_match()) {
-        if(const auto* a=main_.find(Command::Match);a && !a->enabled)main_.invalidate();
-    }
+    if(live() && (old.audio_muted!=snap_.audio_muted || old.audio_failed!=snap_.audio_failed))repaint();
+    if(live() && snap_.audio_failed && (!old.audio_failed || old.state!=snap_.state ||
+                                       old.session!=snap_.session || old.monitor!=snap_.monitor))
+        notify(host()?tr(L"PCの音声を取得できません。既定の出力先を確認してください。",
+                         L"Cannot share PC audio. Check the default output device."):
+                      tr(L"音声を再生できません。既定の出力先を確認してください。",
+                         L"Cannot play audio. Check the default output device."));
     const auto visible_code=request_code_ready()
         ? std::wstring_view(snap_.code) : std::wstring_view{};
     if(visible_code!=code_echo_) {
@@ -695,7 +642,7 @@ void Shell::tick() {
         update_edits();
         main_.invalidate();
     }
-    if(old.remaining_seconds!=snap_.remaining_seconds || old.comparison!=snap_.comparison || old.matched!=snap_.matched ||
+    if(old.remaining_seconds!=snap_.remaining_seconds ||
        old.phase!=snap_.phase || old.host!=snap_.host || old.wan_ready!=snap_.wan_ready ||
        old.direct_unavailable!=snap_.direct_unavailable ||
        old.message!=snap_.message || old.peer!=snap_.peer || !equal_quality(old.quality,snap_.quality))

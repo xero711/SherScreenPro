@@ -1,389 +1,94 @@
 #include "signaling/rendezvous.h"
 #include "signaling/broker.h"
+#include "signaling/broker_lan.h"
 #include "signaling/pairing.h"
 #include "signaling/wan_code.h"
 #include "signaling/wan_sdp.h"
-#include <atomic>
-#include <future>
-#include <mutex>
-#include <stop_token>
 #include <thread>
-#include <utility>
 
 namespace sher::net {
 namespace {
-using namespace std::chrono_literals;
-using wan_code::Result;
+struct Secret {
+    std::string value;
+    ~Secret(){if(!value.empty())SecureZeroMemory(value.data(),value.size());}
+};
+void phase(const Progress& progress,Phase value){if(progress)progress(value);}
 
-std::wstring wide_ascii(std::string_view s) { return {s.begin(), s.end()}; }
-std::string narrow_ascii(std::wstring_view s) {
-    demand(valid_connect_code(s), "invalid request code");
-    std::string out;out.reserve(4);
-    for (wchar_t ch : s) out.push_back(static_cast<char>(ch));
-    return out;
-}
-void phase(const Progress& progress,Phase value) { if(progress)progress(value); }
-Connection selected(std::unique_ptr<Peer> peer,bool host,const pairing::Proof& proof,std::stop_token stop,
-                    const Match& match,const Progress& progress) {
+Connection selected(std::unique_ptr<Peer> peer,bool host,std::string_view code,
+                    std::string_view localSdp,std::string_view offer,std::string_view answer,
+                    std::stop_token stop,const Progress& progress){
+    // A private hint is an optional ICE candidate, never another invitation,
+    // another SDP, a second WebRTC peer, or a substitute for the v5 broker.
+#ifdef SHER_BROKER_LOOPBACK_TEST
+    if(GetEnvironmentVariableW(L"SHER_FIXTURE_NO_HAIRPIN",nullptr,0))
+#endif
+    try_broker_lan(*peer,host,localSdp,offer,answer,stop);
+    demand(peer->wait_ready(stop,25000)&&peer->direct_wan(),"ICE direct connection failed");
     phase(progress,Phase::Authenticating);
-    pairing::confirm(*peer,host,proof,stop,match);
+    pairing::confirm_broker(*peer,host,code,offer,answer,stop);
     auto label=peer->route();
     return {std::move(peer),std::move(label)};
 }
 
-void check_wan_result(Result res, bool join_step) {
-    if (res == Result::ok) return;
-    if (res == Result::cancelled) throw std::runtime_error("cancelled");
-    if (res == Result::rate_limited) throw std::runtime_error("rate limited");
-    if (res == Result::not_found) throw std::runtime_error(join_step ? "code not found" : "request code expired");
-    if (res == Result::expired) throw std::runtime_error(join_step ? "code not found" : "request code expired");
-    throw std::runtime_error("Rendezvous unavailable");
-}
-
-struct RoomCloser {
-    wan_code::Origin origin;
-    std::string token;
-    bool active{};
-    ~RoomCloser() {
-        if (active && !token.empty()) wan_code::close_room(origin, token);
-        if (!token.empty()) SecureZeroMemory(token.data(), token.size());
-    }
-    void release() noexcept { active = false; }
-};
-
-std::string_view extract_sdp_ipv4(std::string_view sdp) noexcept {
-    constexpr std::string_view prefix = "\r\nc=IN IP4 ";
-    const auto pos = sdp.find(prefix);
-    if (pos == sdp.npos) return {};
-    const auto start = pos + prefix.size();
-    const auto end = sdp.find("\r\n", start);
-    if (end == sdp.npos || end <= start) return {};
-    return sdp.substr(start, end - start);
-}
-
-Connection host_broker_v5(std::stop_token stop,const UnifiedReady& ready,const Match& match,const Progress& progress) {
-    demand(broker::status() == broker::Status::Active, "broker disabled");
-    auto peer = std::make_unique<Peer>("", Peer::Route::Broker);
-    const auto offer = wan::broker_sanitize(peer->local(true, stop), true, false);
-    demand(!offer.empty(), "ICE public route unavailable");
+Connection host_broker_v5(std::stop_token stop,const UnifiedReady& ready,const Progress& progress){
+    auto peer=std::make_unique<Peer>("",Peer::Route::Broker);
+    Secret local{peer->local(true,stop)};
+    Secret offer{wan::broker_sanitize(local.value,true,broker::fixture())};
+    demand(!offer.value.empty(),"ICE public route unavailable");
 
     broker::Room room;
-    const auto pin = room.create(offer, stop);
-    if (stop.stop_requested()) throw std::runtime_error("cancelled");
-    const std::wstring sharedCode = wide_ascii(pin);
-    demand(valid_connect_code(sharedCode), "invalid request code");
-    const unsigned ttl = room.remaining_ms();
-    demand(ttl > 0, "broker expired");
+    Secret pin{room.create(offer.value,stop)};
+    if(stop.stop_requested())throw std::runtime_error("cancelled");
+    const auto ttl=room.remaining_ms();
+    demand(ttl&&broker::digits(pin.value),"broker expired");
+    ready({std::wstring(pin.value.begin(),pin.value.end()),ttl,true});
 
-    // Also listen locally on the same 4-digit code so two PCs behind the same
-    // non-hairpinning router still connect seamlessly in Internet mode.
-    std::atomic<int> winner{0};
-    std::stop_source lanStop, wanStop;
-    std::stop_callback linkStop(stop, [&] {
-        lanStop.request_stop();
-        wanStop.request_stop();
-    });
-
-    std::promise<void> lanInit;
-    auto lanInitFuture = lanInit.get_future();
-    std::atomic<bool> lanInitSignaled{false};
-    auto signalLanInit = [&] {
-        if (!lanInitSignaled.exchange(true)) {
-            try { lanInit.set_value(); } catch (...) {}
-        }
-    };
-
-    Connection lanConn;
-    std::exception_ptr lanError;
-    std::jthread lanThread([&](std::stop_token own) {
-        std::stop_callback ended(own,[&]{lanStop.request_stop();});
-        try {
-            lanConn = introduce_lan_claimed(
-                sharedCode, ttl, lanStop.get_token(),
-                [&](std::wstring) { signalLanInit(); },
-                [&]() -> bool {
-                    int expected = 0;
-                    if (!winner.compare_exchange_strong(expected, 1)) return false;
-                    wanStop.request_stop();
-                    return true;
-                },
-                match,false);
-        } catch (...) {
-            signalLanInit();
-            lanError = std::current_exception();
-        }
-    });
-
-    (void)lanInitFuture.wait_for(350ms);
-    if (stop.stop_requested()) {
-        lanStop.request_stop();
-        lanThread.join();
-        (void)room.close();
-        throw std::runtime_error("cancelled");
-    }
-    const auto displayTtl = room.remaining_ms();
-    demand(displayTtl > 0, "broker expired");
-    ready({sharedCode, displayTtl, true});
-
-    std::string answer;
-    std::exception_ptr wanError;
-    try {
-        answer = room.wait(wanStop.get_token());
-    } catch (...) {
-        wanError = std::current_exception();
-    }
-    (void)room.close();
-
-    if (!wanError && !answer.empty()) {
-        int expected = 0;
-        if (winner.compare_exchange_strong(expected, 2)) {
-            lanStop.request_stop();
-            lanThread.join();
-            if (stop.stop_requested()) throw std::runtime_error("cancelled");
-            phase(progress,Phase::Direct);
-            peer->remote_wan(false,answer);
-            demand(peer->wait_ready(stop,25000)&&peer->direct_wan(),"ICE direct connection failed");
-            return selected(std::move(peer),true,pairing::Proof(pairing::Route::Broker,pin,offer,answer),stop,match,progress);
-        }
-    }
-
-    if (winner.load() == 1) {
-        lanThread.join();
-        if (lanError) std::rethrow_exception(lanError);
-        return lanConn;
-    }
-
-    lanStop.request_stop();
-    lanThread.join();
-    if (winner.load() == 1) {
-        if (lanError) std::rethrow_exception(lanError);
-        return lanConn;
-    }
-    if (stop.stop_requested()) throw std::runtime_error("cancelled");
-    if (wanError) std::rethrow_exception(wanError);
-    throw std::runtime_error("broker expired");
+    Secret answer{room.wait(stop)};
+    if(stop.stop_requested())throw std::runtime_error("cancelled");
+    phase(progress,Phase::Direct);
+    // v5 consumes the code at answer time. Delete residual broker state
+    // concurrently with ICE; the thread is always joined before Room dies.
+    std::jthread cleanup([&room]{(void)room.close();});
+    peer->remote_wan(false,answer.value);
+    return selected(std::move(peer),true,pin.value,local.value,offer.value,answer.value,stop,progress);
 }
 
-Connection guest_broker_v5(const std::wstring& code,std::stop_token stop,const Match& match,const Progress& progress) {
-    demand(broker::status() == broker::Status::Active, "broker disabled");
-    const auto pin = narrow_ascii(code);
-
+Connection guest_broker_v5(const std::wstring& code,std::stop_token stop,const Progress& progress){
+    Secret pin{};
+    for(wchar_t ch:code)pin.value.push_back(static_cast<char>(ch));
     broker::Room room;
-    const auto offer = room.claim(pin, stop);
-    if (stop.stop_requested()) throw std::runtime_error("cancelled");
-
-    auto peer = std::make_unique<Peer>("", Peer::Route::Broker);
-    peer->remote_wan(true, offer);
-    const auto answer = wan::broker_sanitize(peer->local(false, stop), false, false);
-    demand(!answer.empty(), "ICE public route unavailable");
-
-    // If both peers share the exact same public IPv4 (e.g. behind the same home
-    // router without NAT hairpinning), quickly try LAN first (~660ms). If they
-    // are actually different households sharing a CGNAT IPv4, LAN misses quickly
-    // and we fall right through to WAN ICE with zero regressions.
-    const auto hostIp = extract_sdp_ipv4(offer);
-    const auto localIp = extract_sdp_ipv4(answer);
-    if (!hostIp.empty() && hostIp == localIp) {
-        bool comparing=false;
-        try {
-            auto local = introduce(false,code,stop,{},[&](const auto& shown,const auto& label){
-                comparing=true;return match(shown,label);
-            },false);
-            // The host selects one winner and closes the WAN room. Do not
-            // release or delay a successful LAN connection on a guest DELETE.
-            room.accepted_locally();
-            return local;
-        }catch(...){
-            if(stop.stop_requested())throw std::runtime_error("cancelled");
-            if(comparing)throw; // Never silently change peers after showing a comparison.
-        }
-    }
-
-    room.submit(answer,stop);
+    Secret offer{room.claim(pin.value,stop)};
+    if(stop.stop_requested())throw std::runtime_error("cancelled");
+    auto peer=std::make_unique<Peer>("",Peer::Route::Broker);
+    peer->remote_wan(true,offer.value);
+    Secret local{peer->local(false,stop)};
+    Secret answer{wan::broker_sanitize(local.value,false,broker::fixture())};
+    demand(!answer.value.empty(),"ICE public route unavailable");
+    room.submit(answer.value,stop);
     phase(progress,Phase::Direct);
-    demand(peer->wait_ready(stop,25000)&&peer->direct_wan(),"ICE direct connection failed");
-    return selected(std::move(peer),false,pairing::Proof(pairing::Route::Broker,pin,offer,answer),stop,match,progress);
+    return selected(std::move(peer),false,pin.value,local.value,offer.value,answer.value,stop,progress);
 }
-
-Connection dial_wan_code(const wan_code::Origin& origin,const std::wstring& code,std::stop_token stop,
-                         const Match& match,const Progress& progress) {
-    wan_code::Joined joined;
-    check_wan_result(wan_code::join_room(origin, code, joined, stop), true);
-    struct Scrub {
-        std::string& token;
-        ~Scrub() { if (!token.empty()) SecureZeroMemory(token.data(), token.size()); }
-    } scrub{joined.guest_token};
-
-    demand(wan::internet_description(joined.offer, true, false, true), "invalid Internet ICE route");
-    auto peer = std::make_unique<Peer>("", Peer::Route::CustomBroker);
-    peer->remote_wan(true, joined.offer);
-    const auto answer = wan::internet_sanitize(peer->local(false, stop), false, false, peer->has_relay());
-    demand(!answer.empty(), "ICE public route unavailable");
-    check_wan_result(wan_code::submit_answer(origin,joined.guest_token,answer,stop),true);
-    phase(progress,Phase::Direct);
-    demand(peer->wait_ready(stop,25000)&&peer->direct_wan(),"ICE direct connection failed");
-    return selected(std::move(peer),false,pairing::Proof(pairing::Route::CustomBroker,narrow_ascii(code),joined.offer,answer),
-                    stop,match,progress);
-}
-
-Connection host_custom_wan_code(const wan_code::Origin& origin,std::stop_token stop,const UnifiedReady& ready,
-                                const Match& match,const Progress& progress) {
-    auto wanPeer = std::make_unique<Peer>("", Peer::Route::CustomBroker);
-    const auto offer = wan::internet_sanitize(wanPeer->local(true, stop), true, false, wanPeer->has_relay());
-    demand(!offer.empty(), "ICE public route unavailable");
-    wan_code::Created created;
-    const auto started = millis();
-    check_wan_result(wan_code::create_room(origin, offer, created, stop), false);
-
-    RoomCloser closer{origin, std::move(created.host_token), true};
-    const std::wstring sharedCode = created.code;
-    demand(valid_connect_code(sharedCode), "invalid request code");
-    // Count creation, listener setup and UI work against the same budget.
-    const auto end = started + created.ttl_ms;
-    const auto remaining = [end]() -> unsigned {
-        const auto now = millis();
-        return now < end ? static_cast<unsigned>(end - now) : 0u;
-    };
-    const auto ttlMs = remaining();
-    demand(ttlMs > 0, "request code expired");
-
-    std::atomic<int> winner{0};
-    std::stop_source lanStop, wanStop;
-    std::stop_callback linkStop(stop, [&] {
-        lanStop.request_stop();
-        wanStop.request_stop();
-    });
-
-    std::promise<void> lanInit;
-    auto lanInitFuture = lanInit.get_future();
-    std::atomic<bool> lanInitSignaled{false};
-    auto signalLanInit = [&] {
-        if (!lanInitSignaled.exchange(true)) {
-            try { lanInit.set_value(); } catch (...) {}
-        }
-    };
-
-    Connection lanConn;
-    std::exception_ptr lanError;
-    std::jthread lanThread([&](std::stop_token own) {
-        std::stop_callback ended(own,[&]{lanStop.request_stop();});
-        try {
-            lanConn = introduce_lan_claimed(
-                sharedCode, ttlMs, lanStop.get_token(),
-                [&](std::wstring) { signalLanInit(); },
-                [&]() -> bool {
-                    int expected = 0;
-                    if (!winner.compare_exchange_strong(expected, 1)) return false;
-                    wanStop.request_stop();
-                    return true;
-                },
-                match,false);
-        } catch (...) {
-            signalLanInit();
-            lanError = std::current_exception();
-        }
-    });
-
-    (void)lanInitFuture.wait_for(500ms);
-    if (stop.stop_requested()) {
-        lanStop.request_stop();
-        lanThread.join();
-        throw std::runtime_error("cancelled");
-    }
-    const auto displayTtl = remaining();
-    demand(displayTtl > 0, "request code expired");
-    ready({sharedCode, displayTtl, true});
-
-    std::string answer;
-    const auto budget = remaining();
-    const auto pollRes = budget ? wan_code::poll_answer(origin, closer.token, answer, budget, wanStop.get_token())
-                                : Result::expired;
-    if (pollRes == Result::ok) {
-        closer.release();
-        int expected = 0;
-        if (winner.compare_exchange_strong(expected, 2)) {
-            lanStop.request_stop();
-            lanThread.join();
-            demand(wan::internet_description(answer, false, false, true), "invalid Internet ICE route");
-            phase(progress,Phase::Direct);
-            wanPeer->remote_wan(false,answer);
-            demand(wanPeer->wait_ready(stop,25000)&&wanPeer->direct_wan(),"ICE direct connection failed");
-            return selected(std::move(wanPeer),true,pairing::Proof(pairing::Route::CustomBroker,narrow_ascii(sharedCode),offer,answer),
-                            stop,match,progress);
-        }
-    }
-
-    if (winner.load() == 1) {
-        wan_code::close_room(origin, closer.token);
-        closer.release();
-        lanThread.join();
-        if (lanError) std::rethrow_exception(lanError);
-        return lanConn;
-    }
-
-    lanStop.request_stop();
-    lanThread.join();
-    if (winner.load() == 1) {
-        if (lanError) std::rethrow_exception(lanError);
-        return lanConn;
-    }
-    if (stop.stop_requested()) throw std::runtime_error("cancelled");
-    check_wan_result(pollRes, false);
-    throw std::runtime_error("request code expired");
-}
-
-Connection host_unified(std::stop_token stop,const UnifiedReady& ready,const Match& match,const Progress& progress,
-                        bool loopbackOnly,bool internet) {
-    if (loopbackOnly || !internet) {
-        // Explicit LAN mode (or self-test fixture): pure local LAN discovery, never hits WAN.
-        return introduce(true, {}, stop,
-            [&](std::wstring code) { ready({std::move(code), 120000u, false}); },
-            match,loopbackOnly);
-    }
-
-    // Custom 4-digit Cloudflare Worker URL (supports IPv6 + TURN with 4-digit code if configured).
-    wan_code::Origin origin;
-    if (wan_code::configured_origin(origin)) {
-        return host_custom_wan_code(origin,stop,ready,match,progress);
-    }
-
-    // v5 only exchanges temporary connection metadata. Direct four-digit sessions never send media through this service.
-    if (broker::status() == broker::Status::Active) {
-        return host_broker_v5(stop,ready,match,progress);
-    }
-
-    throw std::runtime_error("broker disabled");
-}
-
-Connection guest_unified(const std::wstring& code,std::stop_token stop,const Match& match,const Progress& progress,
-                         bool loopbackOnly,bool internet) {
-    // Only a complete request code may select either route. Validate before
-    // reading a configured origin, opening sockets or reporting progress.
-    demand(valid_connect_code(code), "invalid request code");
-
-    if (!loopbackOnly && internet) {
-        wan_code::Origin origin;
-        if (wan_code::configured_origin(origin)) {
-            return dial_wan_code(origin,code,stop,match,progress);
-        }
-        return guest_broker_v5(code,stop,match,progress);
-    }
-
-    // Explicit LAN mode (or loopback fixture).
-    return introduce(false,code,stop,{},match,loopbackOnly);
-}
-
 } // namespace
 
-Connection introduce_unified(bool host, const std::wstring& code, std::stop_token stop,
+Connection introduce_unified(bool host,const std::wstring& code,std::stop_token stop,
                              const UnifiedReady& ready,const Match& match,const Progress& progress,
-                             bool loopbackOnly,bool internet) {
-    demand(static_cast<bool>(match),"comparison unavailable");
-    if (host) {
-        demand(code.empty() && ready, "invalid host request");
-        return host_unified(stop,ready,match,progress,loopbackOnly,internet);
+                             bool loopbackOnly,bool /*internet*/){
+    if(host)demand(code.empty()&&ready,"invalid host request");
+    else demand(valid_connect_code(code),"invalid request code");
+    if(stop.stop_requested())throw std::runtime_error("cancelled");
+    if(loopbackOnly&&!broker::fixture()){
+        // The packaged self-test only. This flag is internal FixtureTag, not
+        // a UI mode, a configuration value or an environment option.
+        demand(static_cast<bool>(match),"comparison unavailable");
+        return introduce(host,code,stop,[&](std::wstring pin){ready({std::move(pin),120000u,false});},match,true);
     }
-    return guest_unified(code,stop,match,progress,loopbackOnly,internet);
+    demand(broker::status()==broker::Status::Active,"broker disabled");
+    if(!broker::fixture()){
+        wan_code::Origin origin;
+        demand(!wan_code::configured_origin(origin),"broker custom origin disabled");
+    }
+    // Both former UI selections use exactly one pinned HTTPS v5 broker. No
+    // local pin listener, no manual SAS fallback and no custom origin.
+    return host?host_broker_v5(stop,ready,progress):guest_broker_v5(code,stop,progress);
 }
-
 } // namespace sher::net

@@ -4,7 +4,7 @@
 
 namespace sher::net::detail {
 using Inbox=std::array<std::deque<Message>,lanes>;
-inline constexpr std::array inbox_priority{Lane::Session,Lane::Input,Lane::Position,Lane::Health,Lane::Ink,Lane::Video};
+inline constexpr std::array inbox_priority{Lane::Session,Lane::Input,Lane::Position,Lane::Health,Lane::Ink,Lane::Audio,Lane::Video};
 static_assert(inbox_priority.size()==lanes);
 
 // Caller supplies an empty, preallocated batch and holds the inbox lock.

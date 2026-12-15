@@ -22,13 +22,13 @@ bool full_pair(bool internet){
         try{a=net::introduce_unified(true,{},stop,[&](const net::ReadyInfo& info){
             demand(info.remaining_ms>0&&info.remaining_ms<=120000,"code countdown");
             published.set_value(info.code);
-        },[&](const auto& v,const auto&){return same(true,v);},{},false,internet);}
+        },[&](const auto& v,const auto&){return same(true,v);},{},!internet,internet);}
         catch(...){failure=std::current_exception();try{published.set_exception(failure);}catch(...){}}
     });
     demand(code.wait_for(35s)==std::future_status::ready,"full path code timeout");
     const auto pin=code.get();
     demand(net::valid_connect_code(pin),"invalid request code");
-    auto b=net::introduce_unified(false,pin,{},{},[&](const auto& v,const auto&){return same(false,v);},{},false,internet);
+    auto b=net::introduce_unified(false,pin,{},{},[&](const auto& v,const auto&){return same(false,v);},{},!internet,internet);
     server.join();
     if(failure)std::rethrow_exception(failure);
     if(a.peer&&b.peer){
@@ -42,7 +42,7 @@ int main(int argc,char** argv){
     try{
         if(std::string_view(argv[1])=="--probe-pair"){
             demand(full_pair(false),"two LAN endpoints did not establish authenticated P2P");
-            std::cout<<"PASS: LAN 4-digit rendezvous + ICE + DTLS between two endpoints.\n";
+            std::cout<<"PASS: 127.0.0.1 only: 4-digit fixture + ICE + DTLS.\n";
             net::cleanup();return 0;
         }
         if(std::string_view(argv[1])=="--probe-broker"){
@@ -67,7 +67,7 @@ int main(int argc,char** argv){
         }
         if(std::string_view(argv[1])=="--probe-internet"){
             demand(full_pair(true),"two internet endpoints did not establish authenticated P2P");
-            std::cout<<"PASS: Internet request code, comparison and ICE + DTLS.\n";
+            std::cout<<"PASS: Broker request code and authenticated ICE + DTLS (no media).\n";
             net::cleanup();return 0;
         }
         if(std::string_view(argv[1])!="--probe-live")return 2;

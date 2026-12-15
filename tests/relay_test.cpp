@@ -1,6 +1,6 @@
 // Offline checks for the encrypted TCP relay: WebSocket framing on the host
 // side, datagram shape filtering, loopback SDP rewriting and a full WebRTC
-// session (6 lanes + bulk video lane) over two bridges joined by an in-memory
+// session (7 lanes + bulk video lane) over two bridges joined by an in-memory
 // message pipe. No network access; everything stays on 127.0.0.1.
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -268,7 +268,7 @@ int main(){
     int rc=0;
     try{
         shapes();framing();latency();session();deadlines_and_quiescence();
-        std::cout<<"PASS: "<<checks<<" relay checks (framing, shapes, loopback SDP, 6 lanes + bulk over bridges)"<<std::endl;
+        std::cout<<"PASS: "<<checks<<" relay checks (framing, shapes, loopback SDP, 7 lanes + bulk over bridges)"<<std::endl;
     }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;rc=1;}
     cleanup();
     WSACleanup();

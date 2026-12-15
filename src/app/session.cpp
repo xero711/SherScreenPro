@@ -1,6 +1,7 @@
 #include "app/internal.h"
 #include "annotation/flow.h"
 #include "app/input_lease.h"
+#include "app/audio_stream.h"
 #include "app/latency.h"
 #include "app/video_policy.h"
 #include "app/video_recovery.h"
@@ -65,6 +66,9 @@ struct Engine::Impl::Link {
     Monitor target{};
     Permissions rights{};Quality quality{};Dims dims{};
     wire::Reassembly assemble;
+    AudioStream<> sound;
+    bool soundFailurePublished{};
+    Bucket soundRate{260};
     std::unique_ptr<Pipeline> media;
     std::unique_ptr<GpuSampler> gpu;
     InputGuard guard; // released before waiting on video teardown
@@ -76,7 +80,7 @@ struct Engine::Impl::Link {
         lastSeen=micros();deadline=millis()+90000;
         stats->values.route=transport->route();
     }
-    ~Link(){guard.revoke();media.reset();}
+    ~Link(){guard.revoke();sound.reset();media.reset();}
     bool live()const{return !stop.stop_requested()&&!done&&!transport->failed();}
     bool current()const{return live()&&app.gate.load()==epoch;}
     bool matches(const Header& h)const{return h.session==session&&h.monitor==monitor&&h.session&&h.monitor;}
@@ -124,6 +128,29 @@ struct Engine::Impl::Link {
     void health(Reader& r,Header h,uint64_t arrival);
     void check_deadline()const{if(millis()>=deadline)throw std::runtime_error(granted?"session time limit":"approval expired");}
     void service_media();
+    AudioScope sound_scope()const noexcept{
+        return {session,monitor,host,granted,acked,
+                current()&&media&&!routeLost&&!recovery.waiting()&&!recovery.requested(),
+                app.audioMuted.load(),app.fixture,rights};
+    }
+    void service_audio(){
+        if(!granted||!acked||!rights.audio)return;
+        auto scope=sound_scope();
+        if(scope.allowed()&&!transport->valid_active_route())scope.current=false;
+        sound.service(scope,micros(),[&](const wire::Bytes& packet){
+            // A concurrent revocation invalidates this epoch before the
+            // session thread can next drain its command queue.
+            return current()&&!routeLost&&host&&rights.audio&&granted&&acked&&
+                   transport->send(Lane::Audio,packet);
+        });
+        if(sound.failed()&&!soundFailurePublished){
+            std::lock_guard g(app.lock);
+            if(current()&&app.state.session==session&&app.state.monitor==monitor){
+                app.state.audio_failed=true;
+                soundFailurePublished=true;
+            }
+        }
+    }
     void adapt();
     void start_media(){
         if(media||!current()||!acked||!granted)return;
@@ -145,6 +172,8 @@ void Engine::Impl::Link::publish(State state,bool reset,bool decoderFallback){
     s.state=state;s.phase=ConnectPhase::None;s.author=author;s.session=session;s.monitor=monitor;s.host=host;
     s.supports_120=peer120&&!transport->video_relay();
     s.decoder_fallback=decoderFallback;
+    s.audio_failed=soundFailurePublished=false;
+    s.audio_muted=!host&&rights.audio&&app.audioMuted.load();
     s.permissions=rights;s.quality=quality;s.selected_id=target.id;s.video_width=dims.w;s.video_height=dims.h;
     s.message.clear();app.metrics=stats;app.expires=deadline;
 }
@@ -160,6 +189,7 @@ void Engine::Impl::Link::grant(const Monitor& selected,Permissions requested,Qua
         demand(now<routeLost||now-routeLost<routeGrace(),"ICE direct route lost");
     }
     guard.revoke();
+    sound.reset();
     media.reset();
     target=selected;
     if(!live()||gen!=app.gate.load())return;
@@ -331,14 +361,14 @@ void Engine::Impl::Link::dispatch(Command& c){
         return;
     }
     if(auto sw=std::get_if<Switch>(&c.data)){
-        if(host&&c.gate==app.gate.load()&&c.monitor==monitor)grant(app.find(sw->id),{true,rights.ink,false,false,false},quality,c.gate,false);
+        if(host&&c.gate==app.gate.load()&&c.monitor==monitor)grant(app.find(sw->id),{true,rights.ink,false,false,false,false},quality,c.gate,false);
         return;
     }
     if(c.monitor!=monitor||!current())return;
     if(auto q=std::get_if<Quality>(&c.data)){
         if(host&&wire::valid(*q)){
             auto expected=epoch;
-            if(app.gate.compare_exchange_strong(expected,epoch+1))grant(target,{true,rights.ink,false,false,rights.clipboard},*q,epoch+1,false);
+            if(app.gate.compare_exchange_strong(expected,epoch+1))grant(target,{true,rights.ink,false,false,rights.clipboard,rights.audio},*q,epoch+1,false);
         }
     }else if(auto draw=std::get_if<InkEvent>(&c.data)){
         annotation(std::move(*draw),author);
@@ -446,13 +476,13 @@ void Engine::Impl::Link::receive(net::Message& message){
             demand(!host&&h.session&&h.monitor&&(!session||h.session==session)&&h.monitor!=monitor&&grants.spend(),"unexpected grant");
             Permissions p;Quality q;Dims shape;
             r.grant(p,q,shape);
-            ++app.gate;epoch=app.gate.load();media.reset();
+            ++app.gate;epoch=app.gate.load();sound.reset();media.reset();
             app.previewId=0;++app.previewGen;app.wake_preview();app.wake.notify_all();
             check_deadline();demand(transport->valid_active_route(),"ICE direct route lost");
             const auto lower=VideoRecovery::lower(quality,dims.h);
             const bool reduced=recovery.waiting()&&lower&&q.height==lower->height&&
                                q.fps==lower->fps&&q.mode==lower->mode&&
-                               p.view&&!p.ink&&!control(p)&&!p.clipboard;
+                               p.view&&!p.ink&&!control(p)&&!p.clipboard&&!p.audio;
             session=h.session;monitor=h.monitor;rights=p;quality=q;dims=shape;
             recovery.scope(session,monitor);
             inputLease.reset();pingMarks={};hasPendingMove=false;lastMoveSent=0;displayInterlock={};
@@ -501,6 +531,13 @@ void Engine::Impl::Link::receive(net::Message& message){
         break;
     }
     case Kind::Motion:case Kind::Action:receive_input(r,h,message.arrived);break;
+    case Kind::Audio:{
+        // This is a host-to-viewer lane only. Old, unauthorized, muted and
+        // burst samples have no effect on the clock or any other media lane.
+        if(!host&&rights.audio&&acked&&!routeLost&&soundRate.spend())
+            (void)sound.receive(sound_scope(),h,r,message.arrived,micros());
+        break;
+    }
     case Kind::Slice:{
         demand(!host&&media,"unexpected video");
         auto f=wire::fragment(h,r);
@@ -583,6 +620,7 @@ void Engine::Impl::Link::service_media(){
             release.session=session;release.monitor=monitor;
             send_input(release,micros());
         }
+        sound.reset();
         rights=VideoRecovery::safe_rights();hasPendingMove=false;waitingMotion.reset();
         assemble={};publish(State::Viewing);lastPing=0;
         return;
@@ -689,7 +727,7 @@ void Engine::Impl::Link::execute(){
                 if(app.gate.compare_exchange_strong(expected,epoch+1)){
                     {std::lock_guard g(stats->lock);stats->values.route=transport->route();}
                     auto capped=quality;capped.fps=60;
-                    grant(target,{true,rights.ink,false,false,rights.clipboard},capped,epoch+1,false);
+                    grant(target,{true,rights.ink,false,false,rights.clipboard,rights.audio},capped,epoch+1,false);
                     continue;
                 }
             }
@@ -759,6 +797,7 @@ void Engine::Impl::Link::execute(){
         // may start a drain on it (cuts are limited while draining).
         if(current())adapt();
         if(current())service_media();
+        if(current())service_audio();
         if(current()&&!host){
             (void)check_display(micros());
             flush_motion(false);
@@ -766,7 +805,7 @@ void Engine::Impl::Link::execute(){
         {std::lock_guard g(stats->lock);stats->sample();}
         if(!inputCommandsPending)transport->wait(hasPendingMove?1:(granted?3:20));
     }
-    guard.revoke();media.reset();
+    guard.revoke();sound.reset();media.reset();
     if(!done&&!transport->failed()){
         try{emit(control_packet(Kind::Quit),Lane::Session);}catch(...){}
     }

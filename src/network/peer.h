@@ -6,8 +6,9 @@
 #include <memory>
 #include <span>
 #include <stop_token>
+#include <string_view>
 namespace sher::net {
-enum class Lane:uint8_t { Session, Position, Input, Ink, Video, Health, Count };
+enum class Lane:uint8_t { Session, Position, Input, Ink, Video, Health, Audio, Count };
 enum class DrainPolicy:uint8_t { Priority, Fair };
 // Process-wide SCTP settings; apply to PeerConnections created afterwards.
 // The first Peer applies profile 1 unless this was called before.
@@ -42,7 +43,11 @@ private:
     int pc_{-1};
     bool wan_{},custom_broker_{},has_relay_{};
     std::string lan_here_,lan_there_;
-    std::array<int,lanes> channels_{-1,-1,-1,-1,-1,-1};
+    // Set only during v5 setup, before this Peer is handed to the session.
+    std::string broker_here_port_,broker_there_port_;
+    bool broker_remote_set_{},broker_binding_started_{};
+    bool selected_broker_lan(std::string_view local,std::string_view remote)const;
+    std::array<int,lanes> channels_=[] { std::array<int,lanes> ids{}; ids.fill(-1); return ids; }();
     void clear() noexcept;
 public:
     explicit Peer(const std::string& bind,Route path=Route::Lan);
@@ -55,6 +60,11 @@ public:
     void remote(bool offer,const std::string& sdp,const std::string& expectedIp);
     void remote_wan(bool offer,const std::string& sdp);
     bool direct_wan() const;
+    // Only adds a route hint to the exact same ICE/DTLS connection; the
+    // broker description (including its cert fingerprint) is never replaced.
+    bool add_broker_lan(std::string here,unsigned prefix,uint16_t herePort,
+                        std::string there,uint16_t therePort);
+    bool begin_broker_binding(bool host,std::string_view offer,std::string_view answer);
 #ifdef SHER_LOOPBACK_BRIDGE_TEST
     // Test peers must be created with the "127.0.0.1" binding.
     void attach_relay(std::shared_ptr<Attachment> link);

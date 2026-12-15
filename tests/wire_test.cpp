@@ -1,12 +1,117 @@
 #include "protocol/wire.h"
+#include "app/audio_stream.h"
 #include "app/video_recovery.h"
 #include <iostream>
 #include <limits>
 using namespace sher;
 using namespace sher::wire;
 template<class F> bool rejects(F f){try{f();}catch(...){return true;}return false;}
+namespace {
+// Only in-memory PCM and counters. No OS playback, recording, socket or GUI.
+struct Source {
+    static inline unsigned starts{},stops{},pending{};
+    static inline bool broken{};
+    bool start(){++starts;return true;}
+    void stop(){++stops;pending=0;}
+    bool failed()const{return broken;}
+    bool pop(audio::Chunk& value){
+        if(!pending)return false;
+        --pending;
+        value[0]=-32768;value[1]=32767;value.back()=-711;
+        return true;
+    }
+};
+struct Sink {
+    static inline unsigned starts{},stops{},pushed{};
+    static inline bool broken{};
+    bool start(){++starts;return true;}
+    void stop(){++stops;}
+    bool failed()const{return broken;}
+    bool push(const audio::Chunk& value){
+        demand(value[0]==-32768&&value[1]==32767&&value.back()==-711,"PCM round trip");
+        ++pushed;return true;
+    }
+};
+void system_audio(){
+    for(unsigned mask=0;mask<256;++mask){
+        Writer offer({Kind::Grant,10,20,1});
+        offer.put_grant({true,false,false,false,false,true},{720,60,VideoMode::Balanced},{1280,720});
+        demand(offer.data[header_size]==33,"separate sound flag");
+        offer.data[header_size]=static_cast<uint8_t>(mask);
+        Reader check{offer.data};(void)check.header(Lane::Session);
+        Permissions p;Quality q;Dims d;
+        const bool ok=!rejects([&]{check.grant(p,q,d);});
+        demand(ok==((mask&1)!=0&&mask<64),"grant reserved bits");
+        if(ok)demand(p.audio==bool(mask&32)&&p.clipboard==bool(mask&16)&&
+                     p.mouse==bool(mask&4)&&p.ink==bool(mask&2)&&p.keyboard==bool(mask&8),
+                     "audio grant alias");
+    }
+    AudioStream<Source,Sink> tx,rx;
+    AudioScope host{10,20,true,false,false,true,false,false,{true,false,false,false,false,true}};
+    std::vector<Bytes> samples;
+    auto send=[&](const Bytes& bytes){samples.push_back(bytes);return true;};
+    tx.service(host,1,send);host.granted=true;
+    tx.service(host,2,send);host.acked=true;host.rights.audio=false;
+    tx.service(host,3,send);host.rights.audio=true;host.fixture=true;
+    tx.service(host,4,send);host.fixture=false;host.current=false;
+    tx.service(host,5,send);host.current=true;host.rights.view=false;
+    tx.service(host,6,send);host.rights.view=true;
+    demand(!Source::starts&&samples.empty(),"unapproved or fixture audio opened");
+    Source::pending=8;
+    tx.service(host,7,send);
+    demand(Source::starts==1&&samples.size()==4&&Source::pending==4,"bounded audio burst");
+    const auto& first=samples[0];
+    demand(first.size()==audio_packet_size&&first.size()==992,"audio size");
+    demand(rejects([&]{(void)Reader{first}.header(Lane::Video);}),"sound on video lane");
+    auto old=first;old[5]=1;
+    demand(rejects([&]{(void)Reader{old}.header(Lane::Audio);}),"old protocol accepted");
+    for(size_t i=0;i<first.size();++i){
+        Reader r{std::span(first).first(i)};
+        demand(rejects([&]{(void)r.header(Lane::Audio);(void)r.sound();}),"truncated audio accepted");
+    }
+    auto extra=first;extra.push_back(0);
+    Reader over{extra};(void)over.header(Lane::Audio);
+    demand(rejects([&]{(void)over.sound();}),"oversize audio accepted");
+    auto viewer=host;viewer.host=false;
+    auto take=[&](size_t i,uint64_t arrival,uint64_t now){
+        Reader r{samples.at(i)};const auto h=r.header(Lane::Audio);
+        return rx.receive(viewer,h,r,arrival,now);
+    };
+    viewer.acked=false;
+    rx.service(viewer,10,send);
+    demand(!Sink::starts&&!take(0,11,11),"viewer not yet ready");
+    viewer.acked=true;rx.service(viewer,12,send);
+    demand(Sink::starts==1&&take(0,12,13)&&!take(0,13,14),"receive sequence replay");
+    demand(!take(1,14,40'015)&&!take(1,20,19),"stale/future local arrival");
+    demand(take(2,15,16)&&!take(1,16,17),"loss or reordering");
+    viewer.muted=true;
+    rx.service(viewer,17,send);
+    demand(Sink::stops==1&&!take(3,18,19),"mute failed");
+    viewer.muted=false;rx.service(viewer,21,send);
+    demand(Sink::starts==2&&!take(3,20,22)&&!take(2,22,23)&&take(3,23,24),
+           "replay after unmute");
+    host.rights.audio=false;
+    tx.service(host,25,send);
+    demand(Source::stops==1&&Source::pending==0&&samples.size()==4,"revoke not flushed");
+    viewer.current=false;rx.service(viewer,26,send);
+    demand(Sink::stops==2,"playback route loss");
+    viewer.current=true;viewer.monitor=21;rx.service(viewer,27,send);
+    demand(!take(3,28,29)&&Sink::pushed==3,"stale audio generation");
+    host.rights.audio=true;host.monitor=21;Source::pending=1;
+    tx.service(host,30,send);
+    demand(take(4,31,32),"new audio generation");
+    Source::broken=Sink::broken=true;
+    tx.service(host,33,send);rx.service(viewer,33,send);
+    tx.service(host,34,send);rx.service(viewer,34,send);
+    demand(tx.failed()&&rx.failed()&&Source::starts==2&&Source::stops==2&&
+           Sink::starts==3&&Sink::stops==3,"failed device retry or leak");
+    tx.reset();rx.reset();
+    demand(!tx.failed()&&!rx.failed(),"failed scope retained");
+}
+}
 int main(){
     try{
+        system_audio();
         Header h{Kind::Grant,10,20,30};Writer w(h);w.put_grant({true,true,false,false,false},{720,30,VideoMode::Balanced},{1280,720});
         for(size_t i=0;i<w.data.size();++i){
             Reader r{std::span(w.data).first(i)};
@@ -103,7 +208,7 @@ int main(){
             slice({Kind::Slice,1,2,11},next,[&](auto& b){one.push_back(b);return true;});
             demand(put(ordered,one[0],2000)&&ordered.discarded==1&&done.id==11,"newer keyframe replaces a lost one");
         }
-        std::cout<<"PASS: framed protocol, malformed/truncated records, reorder, duplication, loss, slow keyframes and IDR recovery\n";
+        std::cout<<"PASS: scoped synthetic PCM, grant/ACK, mute, revoke, route loss, device failure, framed protocol, malformed/truncated records, reorder, duplication, loss, slow keyframes and IDR recovery\n";
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
 

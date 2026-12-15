@@ -1,7 +1,6 @@
 #include "app/internal.h"
 #include "annotation/flow.h"
 #include "signaling/broker.h"
-#include "signaling/wan_code.h"
 #include <dwmapi.h>
 #include <mmsystem.h>
 #include <winrt/base.h>
@@ -42,6 +41,7 @@ void Engine::Impl::start(Begin b) {
         searches.push_back(t);
     }
     previewId=0;++previewGen;++gate;
+    audioMuted=false;
     clear_session(State::Connecting);
     state.host=b.host;state.phase=ConnectPhase::Signaling;
     connection=std::stop_source{};
@@ -126,11 +126,13 @@ void Engine::Impl::main(std::stop_token stop){
                 else if(text=="broker missing")failure=L"コードが無効か使用中です。共有する人に新しいリクエストコードを確認してください。 / Code unavailable or in use. Ask the host for a new request code.";
                 else if(text=="broker expired")failure=L"リクエストコードの有効期限が切れました。新しいコードでやり直してください。 / This request code has expired. Try again with a new code.";
                 else if(text=="broker throttled"||text.find("rate limited")!=text.npos)failure=L"試行回数の上限です。少し待ってからもう一度お試しください。 / Too many attempts. Wait a moment and try again.";
-                else if(text=="broker disabled")failure=L"インターネット接続用のコード発行先が未設定です。同じネットワーク内なら「同じネットワーク」を選んでください。 / Internet codes are not configured. Select Local network if both PCs are on the same network.";
+                else if(text=="broker disabled")failure=L"接続コードの仲介サーバーが利用できません。LANでもコード発行にはインターネットが必要です。 / The request code service is unavailable. An internet connection is required even on a LAN.";
                 else if(text=="broker offline"||text.find("Rendezvous unavailable")!=text.npos)failure=L"サーバーに接続できません。インターネット接続を確認してください。 / Cannot reach the server. Check your internet connection.";
+                else if(text=="broker custom origin disabled")failure=L"この版は既定の仲介先のみ対応します。独自の仲介設定を無効にしてください。 / This build only uses its configured broker. Disable a custom broker override.";
+                else if(text=="broker link lost")failure=L"接続の確認が完了しませんでした。新しいリクエストコードでお試しください。 / Connection verification did not finish. Try a new request code.";
                 else if(text.starts_with("broker "))failure=L"接続情報を確認できません。両方のPCを最新版に更新してください。 / Cannot verify connection details. Update the app on both PCs.";
                 else if(text.find("code not found")!=text.npos)failure=L"コードが見つからないか期限切れです。新しいリクエストコードでやり直してください。 / Code not found or expired. Try again with a new request code.";
-                else if(text.find("locator")!=text.npos)failure=L"同じネットワークに相手が見つかりません。別の場所なら「インターネット」を選んでください。 / No local peer found. For other networks, select Internet on both PCs.";
+                else if(text.find("locator")!=text.npos)failure=L"相手が見つかりません。新しいリクエストコードでやり直してください。 / Host not found. Try again with a new request code.";
                 else if(text.find("port unavailable")!=text.npos)failure=L"別の共有が待機中の場合は、そちらを停止してからお試しください。 / Local port in use. Stop any other pending shares and try again.";
                 else if(text=="comparison protocol mismatch")failure=L"相手を確認できません。両方のPCでアプリを最新版に更新してください。 / Cannot verify the peer. Update the app on both PCs.";
                 else if(text.find("comparison")!=text.npos)failure=L"確認が完了しませんでした。通話などで全組を照合し、違う場合や不明な場合は中止してください。 / Verification failed. Compare every group by voice. Cancel if different or unsure.";
@@ -251,6 +253,7 @@ void Engine::Impl::connection_phase(ConnectPhase phase,std::stop_token stop){
     if(state.state==State::Connecting||state.state==State::Listening)state.phase=phase;
 }
 bool Engine::Impl::match(const std::wstring& shown,const std::wstring& remote,std::stop_token stop){
+    if(!fixture)return false; // Only inert loopback can exercise the legacy verification UI.
     std::lock_guard g(lock);
     if(stop.stop_requested()||connection.stop_requested())return false;
     if(shown.empty()){
@@ -281,8 +284,7 @@ void Engine::set_frame_sink(HWND h,UINT msg){p_->frame_msg.store(msg,std::memory
 std::vector<Monitor> Engine::monitors()const{return p_->monitors();}
 bool Engine::internet_code_available() const {
     if(p_->fixture)return false;
-    wan_code::Origin origin;
-    return net::broker::status()==net::broker::Status::Active || wan_code::configured_origin(origin);
+    return net::broker::status()==net::broker::Status::Active;
 }
 Snapshot Engine::snapshot()const{
     Snapshot out;std::shared_ptr<RuntimeMetrics> metrics;
@@ -295,8 +297,8 @@ Snapshot Engine::snapshot()const{
     return out;
 }
 void Engine::preview(uint64_t selected){p_->set_preview(selected);}
-void Engine::listen(bool internet){p_->start({true,{},internet});}
-void Engine::connect(std::wstring code,bool internet){p_->start({false,std::move(code),internet});}
+void Engine::listen(bool internet){p_->start({true,{},!p_->fixture || internet});}
+void Engine::connect(std::wstring code,bool internet){p_->start({false,std::move(code),!p_->fixture || internet});}
 void Engine::confirm_match(const std::wstring& shown){
     std::lock_guard g(p_->lock);
     auto& s=p_->state;
@@ -308,6 +310,15 @@ void Engine::deny(){disconnect();}
 void Engine::switch_monitor(uint64_t id){p_->post(Switch{id},true);}
 void Engine::set_permissions(Permissions rights){if(!rights.view){disconnect();return;}p_->post(rights,true);}
 void Engine::set_quality(Quality q){p_->post(q);}
+void Engine::set_audio_muted(bool muted){
+    std::lock_guard g(p_->lock);
+    auto& s=p_->state;
+    if(!p_->connection.stop_requested()&&s.state==State::Viewing&&!s.host&&s.permissions.audio&&p_->peer){
+        p_->audioMuted=muted;
+        s.audio_muted=muted;
+        p_->peer->notify();
+    }
+}
 void Engine::disconnect(){p_->cancel();}
 void Engine::send_ink(InkEvent e){if(wire::valid(e))p_->post(std::move(e));}
 std::vector<InkEvent> Engine::drain_ink(){std::lock_guard g(p_->lock);return std::exchange(p_->ink,{});}

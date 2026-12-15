@@ -27,7 +27,7 @@ struct Engine::Impl {
     std::atomic<uint64_t> gate{1};
     std::atomic<HWND> hud{},overlay{},frame_sink{};
     std::atomic<UINT> frame_msg{};
-    std::atomic<bool> hotkey{},frame_pending{};
+    std::atomic<bool> hotkey{},frame_pending{},audioMuted{};
     std::atomic<uint64_t> previewId{},previewGen{};
     HANDLE previewWake{};
     std::deque<uint64_t> searches;

@@ -1,16 +1,35 @@
 #pragma once
-#include "signaling/rendezvous.h"
+#include "network/peer.h"
+#include <string_view>
 
 namespace sher::net::pairing {
-// Raw SDP supplied by the broker is not the peer's identity. Bind the chosen
-// route and the exact role-ordered, validated DTLS descriptions to a peer
-// comparison. The displayed 128 bits are not a credential or encryption key.
-enum class Route : uint8_t { Broker=0, CustomBroker=1 };
-struct Proof final {
-    std::array<uint8_t,32> hash{};
-    std::wstring shown;
-    Proof(Route mode, std::string_view locator, std::string_view offer, std::string_view answer);
+// This is a channel binding, NOT an authorization or proof of the person's
+// identity. The caller must have obtained the peer SDP from the fixed HTTPS
+// v5 broker. Fresh nonces prevent reuse even on an otherwise identical link.
+class Binding final {
+public:
+    using Packet=std::array<uint8_t,74>;
+    Binding(bool host,std::string_view locator,std::string_view offer,std::string_view answer);
+    Binding(const Binding&)=delete;
+    Binding& operator=(const Binding&)=delete;
+    [[nodiscard]] bool complete()const noexcept;
+    [[nodiscard]] bool sending()const noexcept;
+    [[nodiscard]] bool awaiting_ack()const noexcept;
+    [[nodiscard]] Packet emit();
+    void receive(std::span<const uint8_t> bytes);
+private:
+    enum class Step:uint8_t { Challenge=1, Response, Bound, Ack, Done };
+    bool host_;
+    Step step_{Step::Challenge};
+    std::array<uint8_t,32> hash_{};
+    std::array<uint8_t,16> hostNonce_{},guestNonce_{};
+    [[nodiscard]] bool sender_host()const noexcept;
+    [[nodiscard]] Packet packet()const;
+    void advance()noexcept;
 };
-// Always verify the host choice on the encrypted connection before comparison.
-void confirm(Peer&, bool host, const Proof&, std::stop_token, const Match&);
+
+// Only a still-live, verified DTLS peer created on the approved v5 path is
+// eligible. The caller must still wait for explicit local host permission.
+void confirm_broker(Peer&,bool host,std::string_view locator,std::string_view offer,
+                    std::string_view answer,std::stop_token stop);
 }

@@ -12,7 +12,7 @@ void require(bool ok,int line){
     if(!ok)throw std::runtime_error("peer-batch check failed at line "+std::to_string(line));
 }
 #define CHECK(x) require((x), __LINE__)
-constexpr std::array expected_priority{Lane::Session,Lane::Input,Lane::Position,Lane::Health,Lane::Ink,Lane::Video};
+constexpr std::array expected_priority{Lane::Session,Lane::Input,Lane::Position,Lane::Health,Lane::Ink,Lane::Audio,Lane::Video};
 constexpr auto index(Lane lane){return static_cast<size_t>(lane);}
 
 struct Fixture {

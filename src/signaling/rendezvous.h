@@ -3,9 +3,8 @@
 #include <functional>
 namespace sher::net {
 using Ready=std::function<void(std::wstring)>;
-// Called with a live channel binding and peer IP. True only after the user
-// explicitly matched this comparison. Empty comparison signals completion.
-// The application always requires local comparison before the host-approval gate.
+// Internal generated legacy-loopback checks only. Real connections never
+// invoke this callback and always wait for explicit host permission.
 using Match=std::function<bool(const std::wstring&,const std::wstring&)>;
 struct ReadyInfo {
     std::wstring code;
@@ -28,8 +27,7 @@ struct NetworkRuntime {
 };
 Connection introduce(bool host,const std::wstring& code,std::stop_token stop,
                      const Ready& ready,const Match& match,bool loopbackOnly=false);
-// Internal LAN helper used by introduce_unified to listen on a specific 4-digit
-// code shared with WAN rendezvous and atomically claim the first connecting peer.
+// Legacy local fixture. This is never a fallback for production v5 requests.
 Connection introduce_lan_claimed(const std::wstring& preferredPin,unsigned ttlMs,
                                  std::stop_token stop,const Ready& ready,
                                  const Claim& claim,const Match& match,bool loopbackOnly=false);
