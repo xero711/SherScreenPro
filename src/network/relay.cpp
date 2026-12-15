@@ -4,19 +4,15 @@
 #include <mswsock.h>
 #include <iphlpapi.h>
 #include <windows.h>
-#include <winhttp.h>
 #include "network/relay.h"
 #include "core/priority.h"
-#include <shared_mutex>
 #include "signaling/lan.h"
 #include <algorithm>
 #include <charconv>
 #include <condition_variable>
 #include <cstring>
-#include <cstdio>
 #include <mutex>
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "iphlpapi.lib")
 
 namespace sher::net::relay {
@@ -32,7 +28,7 @@ DWORD remaining(ULONGLONG end) noexcept {
 void wipe(std::string& s) noexcept {if(!s.empty())SecureZeroMemory(s.data(),s.size());s.clear();}
 
 // ---------------------------------------------------------------- host side
-// Minimal RFC 6455 server endpoint on the loopback socket from the connector.
+// Minimal RFC 6455 server endpoint on the loopback socket created by the test.
 // Binary messages only, bounded size, no extensions or subprotocols.
 class ServerChannel final : public Channel {
     SOCKET s_;
@@ -63,7 +59,7 @@ class ServerChannel final : public Channel {
         }
         return true;
     }
-    // A Pong owed to the tunnel. The receive thread never waits for the send
+    // A Pong owed to the test link. The receive thread never waits for the send
     // lock (a send can block while the path is congested); whoever holds or next
     // takes the lock writes it.
     std::mutex pong_lock_;                 // guards pong_ and pong_due_ together
@@ -114,7 +110,7 @@ class ServerChannel final : public Channel {
         return select(0,nullptr,&w,nullptr,&none)==1;
     }
     // Send an owed Pong only if that cannot block: never wait for the send lock
-    // or for room in a congested tunnel on the receive path (input, SACKs).
+    // or for room in a congested test link on the receive path (input, SACKs).
     bool try_pong() {
         if(!pong_owed())return true;
         std::unique_lock lock(send_lock_,std::try_to_lock);
@@ -214,224 +210,6 @@ public:
     }
 };
 
-// ---------------------------------------------------------------- guest side
-// WinHTTP WebSocket in asynchronous mode: in synchronous mode a pending
-// receive holds back sends on the same handle. All buffers handed to WinHTTP
-// live in the shared context, which is freed only at HANDLE_CLOSING.
-// A handle that another thread may close (abort, stop): every call on it runs
-// under the shared lock, so it can never be closed (or its value reused) while
-// a call is being made. The calls are asynchronous, so the lock is short.
-struct Guarded {
-    std::shared_mutex lock;
-    HINTERNET h{};
-    template<class F> auto with(F&& f){std::shared_lock g(lock);return f(h);}
-    bool open(){std::shared_lock g(lock);return h!=nullptr;}
-    void set(HINTERNET v){std::unique_lock g(lock);h=v;}
-    ~Guarded(){close();}
-    void close() noexcept {
-        HINTERNET old{};
-        {std::unique_lock g(lock);old=h;h=nullptr;}
-        if(old)WinHttpCloseHandle(old);
-    }
-};
-bool option(HINTERNET h,DWORD name,DWORD value) noexcept {
-    return WinHttpSetOption(h,name,&value,sizeof(value))!=FALSE;
-}
-struct Event {
-    HANDLE h{CreateEventW(nullptr,FALSE,FALSE,nullptr)};
-    ~Event(){if(h)CloseHandle(h);}
-    Event()=default;
-    Event(const Event&)=delete;
-    Event& operator=(const Event&)=delete;
-};
-struct WsState {
-    Event step,read,write;
-    std::atomic<DWORD> step_status{},step_error{},read_bytes{},read_type{},read_error{},write_error{};
-    std::vector<std::uint8_t> rbuf=std::vector<std::uint8_t>(max_message);
-    std::vector<std::uint8_t> sbuf;
-    std::wstring headers;
-    ~WsState(){
-        if(!rbuf.empty())SecureZeroMemory(rbuf.data(),rbuf.size());
-        if(!sbuf.empty())SecureZeroMemory(sbuf.data(),sbuf.size());
-        if(!headers.empty())SecureZeroMemory(headers.data(),headers.size()*sizeof(wchar_t));
-    }
-};
-using WsShared=std::shared_ptr<WsState>;
-struct WsContext {WsShared state;bool upgraded;};
-void CALLBACK notify(HINTERNET,DWORD_PTR raw,DWORD status,void* info,DWORD size) noexcept {
-    auto* owner=reinterpret_cast<WsContext*>(raw);
-    if(!owner)return;
-    if(status==WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING){delete owner;return;}
-    const auto ref=owner->state;
-    if(!owner->upgraded){
-        if(status!=WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE&&status!=WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE&&
-           status!=WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)return;
-        ref->step_error=status==WINHTTP_CALLBACK_STATUS_REQUEST_ERROR&&info&&size>=sizeof(WINHTTP_ASYNC_RESULT)?
-            static_cast<const WINHTTP_ASYNC_RESULT*>(info)->dwError:0u;
-        ref->step_status=status;
-        SetEvent(ref->step.h);
-        return;
-    }
-    if(status==WINHTTP_CALLBACK_STATUS_READ_COMPLETE&&info&&size>=sizeof(WINHTTP_WEB_SOCKET_STATUS)){
-        const auto* st=static_cast<const WINHTTP_WEB_SOCKET_STATUS*>(info);
-        ref->read_bytes=st->dwBytesTransferred;
-        ref->read_type=static_cast<DWORD>(st->eBufferType);
-        ref->read_error=0;
-        SetEvent(ref->read.h);
-    }else if(status==WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE){
-        ref->write_error=0;
-        SetEvent(ref->write.h);
-    }else if(status==WINHTTP_CALLBACK_STATUS_REQUEST_ERROR&&info&&size>=sizeof(WINHTTP_WEB_SOCKET_ASYNC_RESULT)){
-        const auto* r=static_cast<const WINHTTP_WEB_SOCKET_ASYNC_RESULT*>(info);
-        const DWORD code=r->AsyncResult.dwError?r->AsyncResult.dwError:ERROR_WINHTTP_OPERATION_CANCELLED;
-        if(r->Operation==WINHTTP_WEB_SOCKET_RECEIVE_OPERATION){ref->read_error=code;SetEvent(ref->read.h);}
-        else if(r->Operation==WINHTTP_WEB_SOCKET_SEND_OPERATION){ref->write_error=code;SetEvent(ref->write.h);}
-        else{ref->read_error=code;ref->write_error=code;SetEvent(ref->read.h);SetEvent(ref->write.h);}
-    }
-}
-constexpr DWORD callback_events=WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS|WINHTTP_CALLBACK_FLAG_HANDLES;
-bool before_upgrade(DWORD e) noexcept {
-    // No application request could have reached the invitation on these
-    // failures. Don't repeat authentication failures or ambiguous partial I/O.
-    return e==ERROR_WINHTTP_NAME_NOT_RESOLVED||e==ERROR_WINHTTP_CANNOT_CONNECT;
-}
-
-class ClientChannel final : public Channel {
-public:
-    HINTERNET session{},connection{};
-    Guarded ws;
-    WsShared state=std::make_shared<WsState>();
-    std::mutex send_lock;
-    std::atomic<bool> aborted{};
-    DWORD request_flags=WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH;
-    ~ClientChannel() override {
-        abort();
-        if(connection)WinHttpCloseHandle(connection);
-        if(session)WinHttpCloseHandle(session);
-    }
-    void abort() noexcept override {
-        aborted=true;
-        ws.close(); // pending operations complete with REQUEST_ERROR, then HANDLE_CLOSING
-        SetEvent(state->read.h);
-        SetEvent(state->write.h);
-    }
-    bool wait(HANDLE event,DWORD ms){
-        return WaitForSingleObject(event,ms)==WAIT_OBJECT_0&&!aborted;
-    }
-    bool send(Bytes message) override {
-        if(message.empty()||message.size()>max_message)return false;
-        std::lock_guard lock(send_lock);
-        if(!ws.open()||aborted)return false;
-        state->sbuf.assign(message.begin(),message.end());
-        state->write_error=0;
-        const DWORD rc=ws.with([&](HINTERNET h)->DWORD{
-            if(!h)return ERROR_WINHTTP_OPERATION_CANCELLED;
-            return WinHttpWebSocketSend(h,WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,state->sbuf.data(),
-                                        static_cast<DWORD>(state->sbuf.size()));
-        });
-        if(rc!=NO_ERROR){error=rc;where=11;abort();return false;}
-        if(!wait(state->write.h,ws_send_ms)){error=aborted?0:WAIT_TIMEOUT;where=12;abort();return false;}
-        if(state->write_error){error=state->write_error;where=13;abort();return false;}
-        return true;
-    }
-    bool receive(std::vector<std::uint8_t>& out) override {
-        out.clear();
-        std::size_t used=0;
-        const auto end=GetTickCount64()+ws_message_ms;
-        for(unsigned parts=0;parts<256;++parts){
-            if(!ws.open()||aborted||used>=state->rbuf.size()||!remaining(end))break;
-            state->read_error=0;
-            const DWORD rc=ws.with([&](HINTERNET h)->DWORD{
-                if(!h)return ERROR_WINHTTP_OPERATION_CANCELLED;
-                return WinHttpWebSocketReceive(h,state->rbuf.data()+used,static_cast<DWORD>(state->rbuf.size()-used),
-                                               nullptr,nullptr);
-            });
-            if(rc!=NO_ERROR){error=rc;where=21;break;}
-            if(!wait(state->read.h,remaining(end))){error=aborted?0:WAIT_TIMEOUT;where=22;break;}
-            if(state->read_error){error=state->read_error;where=23;break;}
-            used+=state->read_bytes;
-            const auto type=static_cast<WINHTTP_WEB_SOCKET_BUFFER_TYPE>(state->read_type.load());
-            if(type==WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE)continue;
-            if(type==WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE&&used&&used<=state->rbuf.size()){
-                out.assign(state->rbuf.begin(),state->rbuf.begin()+static_cast<std::ptrdiff_t>(used));
-                return true;
-            }
-            error=static_cast<std::uint32_t>(type);where=24;
-            break; // close, text or empty
-        }
-        abort();
-        return false;
-    }
-    // One upgrade attempt. 1 = connected, 0 = retry, -1 = refused.
-    int open(const quick_http::Endpoint& ep,std::stop_token stop,ULONGLONG end,bool fixture=false){
-        // A fresh context per attempt: late callbacks of a failed attempt keep
-        // their own (old) state alive and can no longer signal this one.
-        state=std::make_shared<WsState>();
-        if(!state->step.h||!state->read.h||!state->write.h||stop.stop_requested()||!remaining(end))return -1;
-        Guarded request;
-        request.set(WinHttpOpenRequest(connection,L"GET",L"/v1/link",nullptr,WINHTTP_NO_REFERER,
-                                       WINHTTP_DEFAULT_ACCEPT_TYPES,request_flags));
-        if(!request.open())return 0;
-        // Only the owning thread closes/acquires request handles. A cancelled
-        // callback wakes the wait without racing WinHTTP or the context transfer.
-        std::stop_callback cancel(stop,[&]{SetEvent(state->step.h);});
-        auto owner=std::make_unique<WsContext>(WsContext{state,false});
-        DWORD_PTR context=reinterpret_cast<DWORD_PTR>(owner.get());
-        const bool configured=request.with([&](HINTERNET r){
-            return r&&option(r,WINHTTP_OPTION_DISABLE_FEATURE,WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_COOKIES|
-                             WINHTTP_DISABLE_AUTHENTICATION)&&
-                   option(r,WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE,16384)&&
-                   WinHttpSetOption(r,WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,nullptr,0)&&
-                   WinHttpSetOption(r,WINHTTP_OPTION_CONTEXT_VALUE,&context,sizeof(context))&&
-                   WinHttpSetStatusCallback(r,notify,callback_events,0)!=WINHTTP_INVALID_STATUS_CALLBACK;
-        });
-        if(!configured){
-            request.close();
-            return 0;
-        }
-        (void)owner.release(); // freed at the request's HANDLE_CLOSING
-        auto& headers=state->headers; // survives WinHTTP's last callback on cancellation
-        headers=L"Cache-Control: no-store\r\n";
-        if(fixture)headers+=L"Host: sher-quick.invalid\r\n";
-        headers+=L"Authorization: Bearer ";
-        for(const char c:ep.path)headers.push_back(static_cast<wchar_t>(c));
-        headers+=L"\r\n";
-        const auto step=[&](DWORD expected){
-            return !stop.stop_requested()&&remaining(end)&&wait(state->step.h,remaining(end))&&
-                   !stop.stop_requested()&&remaining(end)&&state->step_status==expected;
-        };
-        if(stop.stop_requested()||!remaining(end))return -1;
-        DWORD send_error{};
-        if(!request.with([&](HINTERNET r){
-               if(r&&WinHttpSendRequest(r,headers.c_str(),static_cast<DWORD>(headers.size()),
-                                        WINHTTP_NO_REQUEST_DATA,0,0,context))return true;
-               send_error=r?GetLastError():ERROR_WINHTTP_OPERATION_CANCELLED;
-               return false;
-           }))return before_upgrade(send_error)?0:-1;
-        if(!step(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE))
-            return !stop.stop_requested()&&remaining(end)&&before_upgrade(state->step_error)?0:-1;
-        if(!request.with([](HINTERNET r){return r&&WinHttpReceiveResponse(r,nullptr);})||
-           !step(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE))return -1;
-        DWORD code{},n=sizeof(code);
-        if(!request.with([&](HINTERNET r){
-               return r&&WinHttpQueryHeaders(r,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
-                                             WINHTTP_HEADER_NAME_BY_INDEX,&code,&n,WINHTTP_NO_HEADER_INDEX);
-           })||code!=101||stop.stop_requested()||!remaining(end))return -1;
-        auto socket_owner=std::make_unique<WsContext>(WsContext{state,true});
-        HINTERNET upgraded=request.with([&](HINTERNET r)->HINTERNET{
-            return r?WinHttpWebSocketCompleteUpgrade(r,reinterpret_cast<DWORD_PTR>(socket_owner.get())):nullptr;
-        });
-        request.close();
-        if(!upgraded)return -1;
-        // Derived WinHTTP handles inherit the status callback. Both handle
-        // contexts are typed, so their independent closing callbacks are safe.
-        (void)socket_owner.release();
-        ws.set(upgraded);
-        if(stop.stop_requested()||!remaining(end)){abort();return -1;}
-        return 1;
-    }
-};
-
 // ---------------------------------------------------------------- helpers
 bool owns_pair(std::uint16_t rtc,std::uint16_t bridge){
     // Both loopback endpoints must be this process's own UDP sockets on
@@ -467,64 +245,6 @@ std::unique_ptr<Channel> serve(std::uintptr_t upgraded){
     demand(c->ready(),"relay socket setup"); // the destructor closes the socket
     return c;
 }
-
-namespace {
-std::unique_ptr<Channel> dial_impl(const quick_http::Endpoint& ep,std::stop_token stop,
-                                   unsigned budget_ms,std::uint16_t port,bool fixture,bool host_marker){
-    if(!quick_http::valid(ep)||stop.stop_requested()||!budget_ms||budget_ms>12000||!port)return nullptr;
-    auto c=std::make_unique<ClientChannel>();
-    const auto end=GetTickCount64()+budget_ms;
-    if(!fixture)c->session=WinHttpOpen(L"SherScreenPro/0.6",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                      WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,WINHTTP_FLAG_ASYNC);
-    if(!c->session)c->session=WinHttpOpen(L"SherScreenPro/0.6",WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                          WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,WINHTTP_FLAG_ASYNC);
-    if(!c->session||!WinHttpSetTimeouts(c->session,2500,3000,4000,45000))return nullptr;
-    if(fixture)c->request_flags=WINHTTP_FLAG_REFRESH;
-    constexpr DWORD tls12=WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-    if(!option(c->session,WINHTTP_OPTION_SECURE_PROTOCOLS,tls12|WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3))
-#endif
-    {
-        if(!option(c->session,WINHTTP_OPTION_SECURE_PROTOCOLS,tls12))return nullptr;
-    }
-    const auto host=fixture?std::wstring(L"127.0.0.1"):std::wstring(ep.host.begin(),ep.host.end());
-    c->connection=WinHttpConnect(c->session,host.c_str(),port,0);
-    if(!c->connection)return nullptr;
-    for(unsigned attempt=0;attempt<3&&!stop.stop_requested()&&remaining(end);++attempt){
-        const int r=c->open(ep,stop,end,host_marker);
-        if(r>0)return c;
-        if(r<0||attempt==2)return nullptr;
-        const auto retry_at=GetTickCount64()+250u*(attempt+1);
-        while(!stop.stop_requested()&&remaining(end)&&remaining(retry_at))
-            std::this_thread::sleep_for(15ms);
-    }
-    return nullptr;
-}
-}
-
-std::unique_ptr<Channel> dial(const quick_http::Endpoint& ep,std::stop_token stop,unsigned budget_ms){
-#ifdef SHER_QUICK_HTTP_TESTING
-    // Test-only builds cannot dial a public Internet host.
-    (void)ep;(void)stop;(void)budget_ms;
-    return nullptr;
-#else
-    return dial_impl(ep,stop,budget_ms,INTERNET_DEFAULT_HTTPS_PORT,false,false);
-#endif
-}
-
-#ifdef SHER_QUICK_HTTP_TESTING
-std::unique_ptr<Channel> dial_loopback(const quick_http::Endpoint& ep,std::uint16_t port,
-                                       std::stop_token stop,unsigned budget_ms){
-    if(ep.host!="fixture.trycloudflare.com")return nullptr;
-    return dial_impl(ep,stop,budget_ms,port,true,true);
-}
-#endif
-
-#ifdef SHER_RELAY_PROBE
-std::unique_ptr<Channel> dial_plain(std::uint16_t port,const std::string& bearer){
-    return dial_impl({"probe.trycloudflare.com",bearer},{},10000,port,true,false);
-}
-#endif
 
 namespace {
 template<class Operation>
@@ -673,9 +393,6 @@ void Bridge::setup(){
            WSAEventSelect(s,reinterpret_cast<WSAEVENT>(readable_),FD_READ)==0,"relay socket mode");
     port_=ntohs(address.sin_port);
     demand(port_>=1024,"relay loopback port");
-#ifdef SHER_RELAY_PROBE
-    born_=micros();
-#endif
 }
 
 Bridge::~Bridge(){
@@ -683,7 +400,7 @@ Bridge::~Bridge(){
     if(udp_!=static_cast<std::uintptr_t>(INVALID_SOCKET))closesocket(static_cast<SOCKET>(udp_));
     if(readable_)WSACloseEvent(reinterpret_cast<WSAEVENT>(readable_));
     link_.reset();
-    keep_.reset(); // closes the tunnel last
+    keep_.reset();
     if(winsock_)WSACleanup();
 }
 
@@ -695,29 +412,9 @@ void Bridge::shutdown() noexcept {
     if(readable_)WSASetEvent(reinterpret_cast<WSAEVENT>(readable_));
     if(out_.joinable())out_.join();
     if(in_.joinable())in_.join();
-    keep_.reset(); // an observer may retain Bridge; its tunnel must not stay up
+    keep_.reset();
 }
 
-#ifdef SHER_RELAY_PROBE
-void Bridge::note(char dir,std::span<const std::uint8_t> d){
-    char line[160];
-    const double t=double(micros()-born_)/1000.0;
-    if(d.size()>=13&&d[0]>=20&&d[0]<=25){
-        unsigned long long seq=0;for(int i=5;i<11;++i)seq=(seq<<8)|d[std::size_t(i)];
-        std::snprintf(line,sizeof(line),"%9.2f %c dtls type %u epoch %u seq %llu len %zu",t,dir,d[0],word(d,3),seq,d.size());
-    }else if(d.size()>=2&&d[0]<=3){
-        std::snprintf(line,sizeof(line),"%9.2f %c stun 0x%04x len %zu",t,dir,word(d,0),d.size());
-    }else std::snprintf(line,sizeof(line),"%9.2f %c other 0x%02x len %zu",t,dir,d.empty()?0:d[0],d.size());
-    std::lock_guard g(trace_lock_);
-    if(trace_.size()<4000)trace_.emplace_back(line);
-}
-std::string Bridge::trace() const {
-    std::lock_guard g(trace_lock_);
-    std::string out;
-    for(const auto& l:trace_){out+=l;out+='\n';}
-    return out;
-}
-#endif
 
 void Bridge::pin(std::uint16_t rtc){
     demand(!rtc_&&!dead_&&rtc>=1024&&rtc!=port_&&owns_pair(rtc,port_),"invalid relay pin");
@@ -786,9 +483,6 @@ void Bridge::outbound(std::stop_token stop){
             if(!plausible(packet)){++stats_.dropped;continue;}
             if(dead_||stop.stop_requested())return;
             frame[0]=datagram;
-#ifdef SHER_RELAY_PROBE
-            note('>',packet);
-#endif
             if(!link_->send(Bytes(frame.data(),static_cast<std::size_t>(n)+1))){fail(4);return;}
             ++stats_.sent;stats_.bytes_out+=static_cast<std::uint64_t>(n);
         }
@@ -805,9 +499,6 @@ void Bridge::inbound(){
         if(msg.size()==1&&msg[0]==flush)continue;
         if(msg.size()<2||msg[0]!=datagram){fail(6);return;} // no control after the exchange
         const Bytes packet(msg.data()+1,msg.size()-1);
-#ifdef SHER_RELAY_PROBE
-        note('<',packet);
-#endif
         if(!plausible(packet)){++stats_.dropped;continue;}
         if(dead_)return;
         if(::send(s,reinterpret_cast<const char*>(packet.data()),static_cast<int>(packet.size()),0)==SOCKET_ERROR){

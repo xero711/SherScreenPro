@@ -1,5 +1,7 @@
 #include "signaling/rendezvous.h"
 #include "signaling/lan.h"
+#include "signaling/pairing.h"
+#include "signaling/broker.h"
 #include <iostream>
 using namespace sher;
 using namespace sher::net;
@@ -10,12 +12,27 @@ int main(){
     // No sockets, scans, passwords, external hosts or real network.
     for(unsigned n=0;n<10000;++n){
         auto d=std::to_wstring(n);d.insert(0,4-d.size(),L'0');
-        CHECK(valid_invitation(d));
+        CHECK(valid_connect_code(d));
+        auto pin=std::to_string(n);pin.insert(0,4-pin.size(),'0');
+        CHECK(broker::digits(pin));
     }
     for(auto bad:{L"",L"1",L"000",L"00000",L"123 ",L" 234",L"9876\n",L"１２３４",L"000a",
                   L"10.0.0.1:49152#AbCdEf",L"@room#secret",L"0000#",L"0000.0",L"+123"})
-        CHECK(!valid_invitation(bad));
-    CHECK(!valid_invitation(std::wstring_view(L"012\0",4)));
+        CHECK(!valid_connect_code(bad));
+    CHECK(!valid_connect_code(std::wstring_view(L"012\0",4)));
+    // No obsolete route or non-code locator may participate in the peer proof.
+    for(auto mode:{pairing::Route::Broker,pairing::Route::CustomBroker}){
+        CHECK(pairing::Proof(mode,"0012","offer","answer").shown.size()==39);
+        for(auto value:{"","012","00000","00x0","1234 ","100.100.10.1 0142","SSP4 old-text"}){
+            bool rejected=false;
+            try{(void)pairing::Proof(mode,value,"offer","answer");}catch(const std::exception&){rejected=true;}
+            CHECK(rejected);
+        }
+    }
+    bool invalid_route=false;
+    try{(void)pairing::Proof(static_cast<pairing::Route>(2),"0012","offer","answer");}
+    catch(const std::exception&){invalid_route=true;}
+    CHECK(invalid_route);
     auto previous=locator();
     for(unsigned i=0;i<512;++i){
         auto d=locator();CHECK(digits(d)&&d!=previous);previous=std::move(d);

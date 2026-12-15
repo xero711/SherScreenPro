@@ -9,7 +9,7 @@
 #include <future>
 #include <condition_variable>
 namespace sher {
-struct Begin {bool host{};std::wstring code;bool internet{};bool quick_tunnel{};};
+struct Begin {bool host{};std::wstring code;bool internet{};};
 struct Grant {uint64_t id{};Permissions p{};Quality q{};};
 struct Switch {uint64_t id{};};
 struct Clipboard {std::wstring text;};

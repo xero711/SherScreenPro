@@ -358,7 +358,7 @@ ID2D1RenderTarget* WindowPaint::begin(HWND hwnd,Graphics& g,float scale,bool vid
     RECT r{};
     if(!GetClientRect(hwnd,&r) || r.right<=0 || r.bottom<=0) return nullptr;
     const D2D1_SIZE_U size{static_cast<UINT32>(r.right),static_cast<UINT32>(r.bottom)};
-    // Don't create an adapter/device just to paint an idle invitation card. A viewer
+    // Don't create an adapter/device just to paint an idle request-code card. A viewer
     // (or explicit preview) is rebuilt on the normal accelerated target instead.
     if(hwnd_!=hwnd || accelerated_!=video_surface) release();
     if(video_surface && frame && valid_surface(*frame) && frame->surface->usable->load()){

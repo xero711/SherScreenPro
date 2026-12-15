@@ -4,6 +4,7 @@
 #include "ui/shell.h"
 #include "ui/viewer_input.h"
 #include <windows.h>
+#include <commctrl.h>
 #include <wincodec.h>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +27,9 @@ sher::Snapshot snapshot_data;
 std::vector<sher::InkEvent> sent;
 std::vector<sher::InputEvent> controls;
 unsigned releases{},approved{},rendered_count{},disconnects{},attempts{},matched_count{},issued{};
-bool seen_internet{},seen_quick{};
+bool seen_internet{};
+std::wstring test_clipboard;
+unsigned code_reads{},code_writes{};
 std::wstring seen_code;
 }
 namespace sher {
@@ -41,7 +44,7 @@ std::vector<Monitor> Engine::monitors() const {
     return {{101,L"Test A",{0,0,2560,1440},true},{102,L"Test B",{-1080,0,0,1920},false}};
 }
 Snapshot Engine::snapshot() const {return snapshot_data;}
-void Engine::listen(bool internet,bool quick){seen_internet=internet;seen_quick=quick;++issued;}
+void Engine::listen(bool internet){seen_internet=internet;++issued;}
 void Engine::connect(std::wstring code,bool internet){seen_code=std::move(code);seen_internet=internet;++attempts;}
 void Engine::confirm_match(const std::wstring& value){
     CHECK(value==snapshot_data.comparison);
@@ -146,77 +149,151 @@ struct NativeUiTests {
             }
         }
     }
-    static void internet(Shell& app,bool save,const wchar_t* invite) {
+    static void press(Surface& surface,Command cmd) {
+        // Exercise the real window procedure and its hit-testing, never SendInput.
+        const auto* action=surface.find(cmd);
+        CHECK(action && action->enabled);
+        const auto r=action->rect;
+        const auto at=MAKELPARAM(ipx((r.l+r.r)*.5f*surface.scale),ipx((r.t+r.b)*.5f*surface.scale));
+        SendMessageW(surface.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,at);
+        CHECK(surface.press==cmd);
+        SendMessageW(surface.hwnd,WM_LBUTTONUP,0,at);
+        CHECK(surface.press==Command::None);
+    }
+    static void request_codes(Shell& app,bool save) {
+        auto& m=app.main_;
+        CHECK(!app.config_.persistent && app.internet_ && !attempts && !issued && !approved);
+        // A desktop does not isolate the system clipboard. Only substitute in-memory
+        // data, and verify the subclass is installed before dispatching edit messages.
+        app.code_clipboard_.read=[](HWND){++code_reads;return test_clipboard;};
+        app.code_clipboard_.write=[](HWND,std::wstring_view text){++code_writes;test_clipboard=text;return true;};
+        for(auto field:{app.code_,app.out_code_}) {
+            DWORD_PTR data{};
+            CHECK(GetWindowSubclass(field,Shell::edit,1,&data) && data==reinterpret_cast<DWORD_PTR>(&app));
+        }
+        CHECK(SendMessageW(app.code_,EM_GETLIMITTEXT,0,0)>4);
+        const auto enter=[&] {
+            SetFocus(app.code_);CHECK(GetFocus()==app.code_);
+            SendMessageW(app.code_,WM_KEYDOWN,VK_RETURN,0);
+        };
+        for(bool internet:{false,true}) {
+            const auto before=attempts;
+            app.command(internet?Command::ChooseInternet:Command::ChooseLan,m);
+            CHECK(app.internet_==internet && app.accepting_code());
+            layout(app,m,830,570,internet?L"ja-home-wan":L"ja-home-lan",save);
+            CHECK(m.find(Command::Listen)->hint==L"リクエストコードを生成" &&
+                  m.find(Command::Join)->hint==L"リクエストを送信");
+            for(auto invalid:{L"",L"123",L"12345",L"0000#old",L"127.0.0.1:2048#legacy",L"@room#secret",
+                              L" 0042",L"0042 ",L"１２３４",L"00２1",L"0x34",L"+123",L"12 3",L"0000\t",
+                              L"100.100.10.1 0142",L"SSP4 test-demo.trycloudflare.com AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA"}) {
+                SetWindowTextW(app.code_,invalid);press(m,Command::Join);
+                CHECK(attempts==before && !app.notice_.empty() && app.internet_==internet);
+                test_clipboard=invalid;
+                SetWindowTextW(app.code_,L"9876"); // A failed paste must not leave a stale valid code.
+                const auto reads=code_reads;
+                SendMessageW(app.code_,WM_PASTE,0,0);
+                CHECK(code_reads==reads+1 && input_text(app.code_).empty() && !app.notice_.empty());
+                enter();CHECK(attempts==before && !issued && !approved);
+            }
+            for(const auto& invalid:{std::wstring(L"0042\r\n1234"),std::wstring(L"0042\n"),std::wstring(L"0042\r"),
+                                     std::wstring(L"0042\0x",6),std::wstring(8193,L'7')}) {
+                test_clipboard=invalid;
+                SendMessageW(app.code_,WM_PASTE,0,0);
+                CHECK(input_text(app.code_).empty());enter();CHECK(attempts==before);
+            }
+            SetWindowTextW(app.code_,L"");
+            for(auto key:std::wstring_view(L"123456"))SendMessageW(app.code_,WM_CHAR,key,0);
+            CHECK(input_text(app.code_).size()>4);enter();CHECK(attempts==before);
+            SetWindowTextW(app.code_,L"");
+            for(auto key:std::wstring_view(L"0000"))SendMessageW(app.code_,WM_CHAR,key,0);
+            CHECK(input_text(app.code_)==L"0000" && attempts==before);
+            app.composing_=true;enter();CHECK(attempts==before);
+            app.composing_=false;enter();
+            CHECK(seen_code==L"0000" && seen_internet==internet && attempts==before+1 && input_text(app.code_).empty());
+            test_clipboard=L"0042";
+            SetWindowTextW(app.code_,L"99");SendMessageW(app.code_,WM_PASTE,0,0);
+            CHECK(input_text(app.code_)==L"0042" && attempts==before+1);
+            layout(app,m,830,570,internet?L"ja-entered-wan":L"ja-entered-lan",save);
+            press(m,Command::Join);
+            CHECK(seen_code==L"0042" && seen_internet==internet && attempts==before+2 && input_text(app.code_).empty());
+            SetWindowTextW(app.code_,L"0142");
+            press(m,internet?Command::ChooseLan:Command::ChooseInternet);
+            CHECK(app.internet_!=internet && input_text(app.code_).empty());
+            app.command(internet?Command::ChooseInternet:Command::ChooseLan,m);
+        }
+        CHECK(attempts==4 && !issued && !approved && !code_writes);
+        app.notice_.clear();
+        std::printf("Request codes: LAN/Internet, WM_PASTE (%u memory reads), Enter, click, overflow and leading zeroes verified.\n",code_reads);
+    }
+    static void internet(Shell& app,bool save) {
         app.snap_={};snapshot_data={};
         auto& m=app.main_;
         CHECK(!app.config_.persistent && app.internet_ && input_text(app.code_).empty());
-        app.config_.en=true;app.theme_=Theme::make(true);
-        layout(app,m,830,570,L"en-home-min",save);
-        const auto check_home=[&](bool english){
-            const auto* code=m.find(Command::Listen);
-            const auto* trouble=m.find(Command::Trouble);
-            CHECK(code && code->enabled && code->hint==(english?L"Create code":L"コード発行"));
-            CHECK(!m.find(Command::ListenInternet) && trouble && trouble->enabled);
-            CHECK(code->rect.w()==m.find(Command::Quality)->rect.w() && code->rect.b<trouble->rect.t);
-            CHECK(m.find(Command::Join)->hint==(english?L"Connect":L"接続"));
-        };
-        check_home(true);
-        app.command(Command::ListenInternet,m); // An obsolete home button can't create a tunnel.
-        CHECK(!issued);
         for(bool english:{false,true}) {
-            app.config_.en=english;
+            app.config_.en=english;app.theme_=Theme::make(english);
             layout(app,m,830,570,english?L"en-home-min":L"ja-home-min",save);
-            check_home(english);
-            app.command(Command::Trouble,m);
-            CHECK(app.page_==Page::Trouble && !issued);
-            layout(app,m,830,570,english?L"en-code-help":L"ja-code-help",save);
-            const auto* create=m.find(Command::ListenInternet);
-            CHECK(create && create->enabled && create->hint==(english?L"Create invite text":L"招待テキストを作成"));
+            const auto* code=m.find(Command::Listen);
+            CHECK(code && code->enabled && code->hint==(english?L"Generate request code":L"リクエストコードを生成"));
+            CHECK(code->rect.w()==m.find(Command::Quality)->rect.w() && code->rect.t>m.find(Command::Quality)->rect.b);
+            CHECK(m.find(Command::Join)->hint==(english?L"Send request":L"リクエストを送信"));
+            press(m,Command::Help);
+            CHECK(app.page_==Page::Help && !issued);
+            layout(app,m,830,570,english?L"en-help":L"ja-help",save);
             CHECK(!m.find(Command::Listen) && !m.find(Command::Join) && m.find(Command::Home));
-            app.command(Command::Listen,m);
+            const auto reads=code_reads;
+            app.command(Command::Listen,m);app.command(Command::Join,m);
+            SendMessageW(app.code_,WM_PASTE,0,0);
+            CHECK(code_reads==reads && !issued && attempts==4);
             app.command(Command::ChooseLan,m);
-            app.command(Command::Home,m);
+            press(m,Command::Home);
             CHECK(!issued && app.internet_ && app.page_==Page::Home);
         }
-        app.page_=Page::Help;layout(app,m,830,570,L"en-help",save);
         app.page_=Page::Settings;layout(app,m,830,570,L"en-settings-min",save);
         app.page_=Page::Home;
         if(app.restricted_) {
             // Don't register a system hotkey in a fixture. The engine only records the requested path.
             app.hot_=true;
-            app.command(Command::Listen,m);
-            CHECK(issued==1 && seen_internet && !seen_quick && !app.quick_invite_);
-            app.command(Command::Trouble,m);
-            CHECK(issued==1 && app.page_==Page::Trouble);
-            app.command(Command::ListenInternet,m);
-            CHECK(issued==2 && seen_internet && seen_quick && app.quick_invite_ && app.page_==Page::Home);
-            app.command(Command::ListenInternet,m);
-            CHECK(issued==2);
+            for(bool internet:{false,true}) {
+                app.command(internet?Command::ChooseInternet:Command::ChooseLan,m);
+                layout(app,m,830,570,internet?L"en-home-min":L"en-home-lan",save);
+                const auto before=issued;
+                press(m,Command::Listen);
+                CHECK(issued==before+1 && seen_internet==internet && !approved);
+            }
             app.hot_=false;
         }
         snapshot_data={};
         snapshot_data.host=true;snapshot_data.state=State::Connecting;
         snapshot_data.phase=ConnectPhase::Signaling;app.tick();
-        layout(app,m,830,570,L"en-invite-start",save);
+        layout(app,m,830,570,L"en-code-start",save);
         CHECK(app.state_name()==L"Preparing" && m.find(Command::Stop) && !m.find(Command::Join));
         snapshot_data.host=false;app.tick();CHECK(app.state_name()==L"Finding peer");
         snapshot_data.host=true;snapshot_data.state=State::Listening;
         snapshot_data.wan_ready=true;snapshot_data.remaining_seconds=65;snapshot_data.code=L"0042";app.tick();
         layout(app,m,830,570,L"en-code-ready",save);
-        CHECK(input_text(app.out_code_)==L"0042" && app.current_invitation() && m.find(Command::CopyCode)->enabled);
-        snapshot_data.code=invite;CHECK(!app.current_invitation());
-        app.tick();layout(app,m,830,570,L"en-full-ready",save);
-        CHECK(input_text(app.out_code_)==invite && app.current_invitation() && app.out_compact_);
+        CHECK(input_text(app.out_code_)==L"0042" && app.current_request_code() && m.find(Command::CopyCode)->enabled);
+        test_clipboard.clear();
+        press(m,Command::CopyCode);
+        CHECK(test_clipboard==L"0042" && code_writes==1);
+        SendMessageW(app.out_code_,EM_SETSEL,1,2);
+        SendMessageW(app.out_code_,WM_COPY,0,0);
+        CHECK(test_clipboard==L"0042" && code_writes==2);
+        snapshot_data.code=L"00423";CHECK(!app.current_request_code());
+        SendMessageW(app.out_code_,WM_COPY,0,0);
+        app.tick();layout(app,m,830,570,L"en-code-invalid",false);
+        CHECK(input_text(app.out_code_).empty() && !app.current_request_code() && !m.find(Command::CopyCode)->enabled && code_writes==2);
+        snapshot_data.code=L"0120";app.tick();CHECK(app.current_request_code());
         snapshot_data.remaining_seconds=0;
-        CHECK(!app.current_invitation()); // Never read or write the actual clipboard in a test.
+        CHECK(!app.current_request_code());
+        app.command(Command::CopyCode,m);CHECK(code_writes==2);
         app.tick();layout(app,m,830,570,L"en-expired",save);
         CHECK(app.state_name()==L"Expired");
         CHECK(!m.find(Command::CopyCode)->enabled && m.find(Command::Stop)->enabled);
         CHECK(input_text(app.out_code_).empty() && app.code_echo_.empty());
-        snapshot_data.code.clear();app.quick_invite_=false;
+        snapshot_data.code.clear();
         app.tick();layout(app,m,830,570,L"en-code-expired",save);
-        CHECK(app.state_name()==L"Expired" && m.find(Command::CopyCode)->hint==L"Copy code");
-        CHECK(!m.find(Command::CopyCode)->enabled && !app.current_invitation());
+        CHECK(app.state_name()==L"Expired" && m.find(Command::CopyCode)->hint==L"Copy request code");
+        CHECK(!m.find(Command::CopyCode)->enabled && !app.current_request_code());
         snapshot_data.state=State::Connecting;snapshot_data.phase=ConnectPhase::Direct;
         app.tick();layout(app,m,830,570,L"en-p2p",save);
         CHECK(app.state_name()==L"Trying P2P" && m.find(Command::Stop)->enabled && !m.find(Command::CopyCode));
@@ -226,17 +303,17 @@ struct NativeUiTests {
         CHECK(app.state_name()==L"Securing link" && !m.find(Command::Match));
         snapshot_data={};snapshot_data.state=State::Error;
         const auto issued_before_error=issued;
-        snapshot_data.direct_unavailable=true;app.last_host_=true;app.quick_invite_=false;
-        snapshot_data.message=L"直接接続できません。共有側で「コードでつながらないとき」を開いてください。 / Direct connection failed. Ask the host to open “Code not working?”";
+        snapshot_data.direct_unavailable=true;app.last_host_=true;
+        snapshot_data.message=L"直接接続できません。別のネットワークでお試しください。 / Direct connection failed. Try another network.";
         app.tick();layout(app,m,830,570,L"en-retry",save);
-        CHECK(app.connection_error()==L"Direct connection failed. Ask the host to open “Code not working?”");
-        CHECK(m.find(Command::Join)->enabled && m.find(Command::Trouble)->enabled && !m.find(Command::ListenInternet));
+        CHECK(app.connection_error()==L"Direct connection failed. Try another network.");
+        CHECK(m.find(Command::Join)->enabled && m.find(Command::Listen)->enabled && m.find(Command::Help));
         app.config_.en=false;app.theme_=Theme::make(false);
         layout(app,m,830,570,L"ja-retry",save);
         app.last_host_=false;layout(app,m,830,570,L"ja-retry-guest",save);
-        CHECK(issued==issued_before_error); // A failed 4-digit attempt cannot create a tunnel.
+        CHECK(issued==issued_before_error); // A failed request must not automatically create a new code.
         snapshot_data.direct_unavailable=false;app.tick();layout(app,m,830,570,L"ja-retry-other",save);
-        CHECK(app.connection_error()==L"直接接続できません。共有側で「コードでつながらないとき」を開いてください。");
+        CHECK(app.connection_error()==L"直接接続できません。別のネットワークでお試しください。");
         CHECK(input_text(app.code_).empty() && attempts==4);
         CHECK(app.show_connection_error());
         app.command(Command::ChooseLan,m);CHECK(!app.show_connection_error());
@@ -773,35 +850,7 @@ struct NativeUiTests {
         app.page_=Page::History;app.history_={L"192.0.2.20",L"192.0.2.21"};
         layout(app,m,830,570,L"ja-history",save);
         app.page_=Page::Home;
-        CHECK(app.internet_);
-        for(auto invalid:{L"",L"123",L"12345",L"0000#old",L"127.0.0.1:2048#legacy",L"@room#secret"}){
-            SetWindowTextW(app.code_,invalid);
-            app.command(Command::Join,m);
-            CHECK(attempts==0);
-        }
-        SetWindowTextW(app.code_,L"１２３４");app.command(Command::Join,m);
-        CHECK(seen_code==L"1234"&&seen_internet&&attempts==1);
-        app.command(Command::ChooseLan,m);CHECK(!app.internet_);
-        layout(app,m,830,570,L"ja-home-lan",save);
-        CHECK(m.find(Command::Listen)->hint==L"コード発行" && m.find(Command::Join)->hint==L"接続");
-        CHECK(!m.find(Command::Trouble) && !m.find(Command::ListenInternet));
-        app.command(Command::Trouble,m);CHECK(app.page_==Page::Home && !issued);
-        SetWindowTextW(app.code_,L"0042");app.command(Command::Join,m);
-        CHECK(seen_code==L"0042"&&!seen_internet&&attempts==2);
-        app.command(Command::ChooseInternet,m);CHECK(app.internet_);
-        SetWindowTextW(app.code_,L"100.100.10.1 0142");app.command(Command::Join,m);
-        CHECK(seen_code==L"100.100.10.1 0142"&&attempts==3);
-        constexpr wchar_t invite[]=L"SSP4 test-demo.trycloudflare.com AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA";
-        app.command(Command::ChooseLan,m);
-        SetWindowTextW(app.code_,invite);app.command(Command::Join,m);
-        CHECK(!app.internet_ && attempts==3 && input_text(app.code_)==invite);
-        layout(app,m,830,570,L"ja-full-lan",save);
-        app.command(Command::ListenInternet,m);CHECK(!app.internet_ && issued==0);
-        app.command(Command::ChooseInternet,m);
-        layout(app,m,830,570,L"ja-join-full",save);
-        app.command(Command::Join,m);
-        CHECK(seen_code==invite&&seen_internet&&attempts==4);
-        app.notice_.clear();
+        request_codes(app,save);
         app.preview_=true;
         app.message(m.hwnd,WM_SIZE,SIZE_MINIMIZED,0);
         CHECK(!app.preview_);
@@ -822,7 +871,7 @@ struct NativeUiTests {
         snapshot_data=app.snap_;app.command(Command::Match,m);CHECK(matched_count==1);
         app.snap_=snapshot_data;layout(app,m,830,570,L"en-compared",save);
         CHECK(!m.find(Command::Match)->enabled&&!m.find(Command::Approve));
-        internet(app,save,invite);
+        internet(app,save);
         app.config_.en=false;app.theme_=Theme::make(false);
         app.snap_={};snapshot_data={};
         app.snap_.state=State::Pending;app.snap_.peer=L"192.0.2.20";app.snap_.host=true;
@@ -992,19 +1041,21 @@ struct NativeUiTests {
            rendered_count,affinity?"yes":"not available");
         host_clearance(app);
         external_capture(app,save);
-        // The public build has no default Internet broker. It must not start
-        // WAN four-digit discovery or an external helper from a generic action.
+        // A build without a usable Internet endpoint must never silently switch
+        // modes. Local requests are still available after explicit selection.
         app.snap_={};snapshot_data={};app.page_=Page::Home;app.dialog_=Dialog::None;
         app.draining_=app.switching_=false;app.internet_=true;app.internet_code_available_=false;
         app.selected_=101;
-        layout(app,m,830,570,L"en-public-invite-primary",false);
-        CHECK(!m.find(Command::Listen) && m.find(Command::ListenInternet));
-        const auto last_issued=issued,last_attempts=attempts;
-        app.command(Command::Listen,m);CHECK(issued==last_issued);
+        layout(app,m,830,570,L"en-code-unavailable",save);
+        CHECK(!m.find(Command::Listen)->enabled && !m.find(Command::Join)->enabled && m.find(Command::ChooseLan)->enabled);
+        const auto last_issued=issued,last_attempts=attempts,last_reads=code_reads;
+        app.command(Command::Listen,m);
         SetWindowTextW(app.code_,L"1234");app.command(Command::Join,m);
-        CHECK(attempts==last_attempts && !app.notice_.empty());
-        app.command(Command::ListenInternet,m);
-        CHECK(issued==last_issued+1 && seen_internet && seen_quick && app.quick_invite_);
+        SendMessageW(app.code_,WM_PASTE,0,0);
+        CHECK(issued==last_issued && attempts==last_attempts && code_reads==last_reads);
+        press(m,Command::ChooseLan);
+        layout(app,m,830,570,L"en-code-local-only",false);
+        CHECK(!app.internet_ && m.find(Command::Listen)->enabled && m.find(Command::Join)->enabled && input_text(app.code_).empty());
         app.dispose();CHECK(disconnects==1);
     }
 };

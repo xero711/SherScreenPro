@@ -1,7 +1,5 @@
 #include "ui/shell.h"
 #include "signaling/lan.h"
-#include "signaling/wan_invite.h"
-#include <cwctype>
 #include <utility>
 
 namespace sher::ui {
@@ -33,22 +31,37 @@ Icon tool_icon(InkTool type) noexcept {
     }
 }
 } // namespace
-std::wstring Shell::code_input() const {
-    auto s=input_text(code_);
-    while(!s.empty() && (s.front()==L' ' || s.front()==L'\t' || s.front()==L'\r' || s.front()==L'\n'))
-        s.erase(s.begin());
-    while(!s.empty() && (s.back()==L' ' || s.back()==L'\t' || s.back()==L'\r' || s.back()==L'\n'))
-        s.pop_back();
-    for(wchar_t& ch:s) {
-        if(ch>=L'０' && ch<=L'９') ch=static_cast<wchar_t>(L'0'+(ch-L'０'));
-    }
-    return s;
+bool Shell::valid_request_code(std::wstring_view code) noexcept {
+    return net::lan::digits(code); // Exactly four ASCII digits, including leading zeroes.
 }
-bool Shell::current_invitation() const {
-    if(draining_ || snap_.state!=State::Listening || snap_.remaining_seconds<=0 || snap_.code.empty())return false;
+bool Shell::request_code_ready() const noexcept {
+    return !draining_ && snap_.state==State::Listening && snap_.remaining_seconds>0 &&
+           valid_request_code(snap_.code);
+}
+bool Shell::current_request_code() const {
+    if(!request_code_ready())return false;
     const auto fresh=engine_.snapshot();
     return fresh.state==State::Listening && fresh.remaining_seconds>0 &&
-        fresh.wan_ready==snap_.wan_ready && fresh.code==snap_.code;
+        fresh.session==snap_.session && fresh.wan_ready==snap_.wan_ready && fresh.code==snap_.code;
+}
+void Shell::invalid_request_code() {
+    notify(tr(L"リクエストコードは半角数字4桁で入力してください",L"Enter exactly 4 digits (0–9) for the request code."));
+    SetFocus(code_);SendMessageW(code_,EM_SETSEL,0,-1);
+}
+void Shell::paste_request_code() {
+    if(!accepting_code())return;
+    // Check the complete clipboard value before EDIT can drop a newline or
+    // truncate trailing characters. Never append to or reuse a stale code.
+    const bool internet=internet_;
+    const auto text=code_clipboard_.read(main_.hwnd);
+    if(!accepting_code() || internet!=internet_)return;
+    if(!valid_request_code(text)) {
+        SetWindowTextW(code_,L"");
+        invalid_request_code();
+        return;
+    }
+    SetWindowTextW(code_,text.c_str());
+    SendMessageW(code_,EM_SETSEL,4,4); // Pasting never sends a request.
 }
 size_t Shell::comparison_groups() const noexcept {
     // Display and confirm exactly the same complete fingerprint. Reject a truncated tail,
@@ -96,7 +109,7 @@ std::wstring Shell::state_name() const {
     if(draining_)return str(tr(L"切断中",L"Stopping"));
     switch(snap_.state) {
     case State::Idle:return str(tr(L"待機中",L"Ready"));
-    case State::Listening:return str(snap_.remaining_seconds>0 && !snap_.code.empty()?
+    case State::Listening:return str(request_code_ready()?
         tr(L"接続待ち",L"Waiting"):tr(L"期限切れ",L"Expired"));
     case State::Connecting:
         switch(snap_.phase) {
@@ -712,31 +725,32 @@ void Shell::command(Command cmd,Surface& s) {
             ShowWindow(main_.hwnd,SW_RESTORE);SetForegroundWindow(main_.hwnd);
         }else if(idle) next_page(Page::Settings);
         break;
-    case Command::Trouble:
-        if(idle && internet_ && page_==Page::Home)next_page(Page::Trouble);
-        break;
     case Command::Help:case Command::History:
         if(idle)next_page(cmd==Command::Help?Page::Help:Page::History);
         break;
     case Command::Turn:
         if(idle)dialog(Dialog::Turn);
         break;
-    case Command::ChooseInternet:
+    case Command::ChooseInternet:case Command::ChooseLan:
         if(idle && page_==Page::Home) {
-            close_menu();internet_code_available_=engine_.internet_code_available();
-            internet_=true;notice_.clear();main_.invalidate();
+            close_menu();
+            const bool internet=cmd==Command::ChooseInternet;
+            if(internet)internet_code_available_=engine_.internet_code_available();
+            // A local code must not be submitted to a different discovery service.
+            if(internet_!=internet || (internet && !internet_code_available_))SetWindowTextW(code_,L"");
+            internet_=internet;notice_.clear();update_edits();main_.invalidate();
         }
-        break;
-    case Command::ChooseLan:
-        if(idle && page_==Page::Home) {close_menu();internet_=false;notice_.clear();main_.invalidate();}
         break;
     case Command::Device0:case Command::Device1:case Command::Device2:
     case Command::Device3:case Command::Device4: {
         const auto n=static_cast<size_t>(cmd)-static_cast<size_t>(Command::Device0);
         if(!idle||page_!=Page::History||n>=history_.size())break;
         next_page(Page::Home);UpdateWindow(main_.hwnd);
-        SetWindowTextW(code_,L"");SetFocus(code_);
-        notify(tr(L"相手から新しいコードか招待テキストを受け取ってください",L"Ask for a new code or invite text."));
+        SetWindowTextW(code_,L"");
+        if(accepting_code()) {
+            SetFocus(code_);
+            notify(tr(L"相手から新しいリクエストコードを受け取ってください",L"Ask the host for a new request code."));
+        }
         break;
     }
     case Command::Match:{
@@ -755,62 +769,35 @@ void Shell::command(Command cmd,Surface& s) {
             preview_=!preview_;
             main_.paint.clear_video();engine_.preview(preview_?selected_:0);
         }break;
-    case Command::Listen:case Command::ListenInternet:
-        // Start the external helper only after an explicitly labelled invite action.
-        if(idle && selected_ && (cmd==Command::Listen ? page_==Page::Home && (!internet_ || internet_code_available_) :
-                                (internet_ && (page_==Page::Trouble || (page_==Page::Home && !internet_code_available_))))) {
+    case Command::Listen:
+        if(accepting_code() && selected_) {
             if(preview_){preview_=false;engine_.preview(0);main_.paint.clear_video();}
             disconnect_hotkey(true);
             if(!hide_from_capture(true)) {
-                notify(tr(L"接続情報を画面共有から隠せないため、開始できません",
-                          L"Unable to exclude the invitation from capture."));
+                notify(tr(L"リクエストコードを画面共有から隠せないため、開始できません",
+                          L"Unable to hide the request code from screen capture."));
                 disconnect_hotkey(false);break;
             }
-            SetWindowTextW(code_,L"");sync_edit_font(code_);
-            const bool quick=(cmd==Command::ListenInternet);
-            if(quick)next_page(Page::Home);
-            last_host_=true;last_internet_=internet_;quick_invite_=quick;
-            engine_.listen(internet_,quick);
+            SetWindowTextW(code_,L"");
+            last_host_=true;last_internet_=internet_;
+            engine_.listen(internet_);
         }break;
     case Command::Join:
-        if(idle && page_==Page::Home) {
-            const auto code=code_input();
-            const bool is_ssp4=net::wan::invitation(code).has_value();
-            const bool is_tail=net::lan::tail_invite(code).has_value();
-            const bool is_digits=net::lan::digits(code);
-            if(is_ssp4 && !internet_) {
-                // Pasting into a LAN-only session must never silently enable an external connection.
-                notify(tr(L"招待テキストを使うには、上の「インターネット」を選んでください",
-                          L"Select Internet above to use invite text."));
-                break;
-            }
-            if(is_digits && internet_ && !internet_code_available_) {
-                notify(tr(L"インターネット接続では、相手から届いた招待テキストを貼り付けてください",
-                          L"For an internet connection, paste invite text from the host."));
-                SetFocus(code_);SendMessageW(code_,EM_SETSEL,0,-1);break;
-            }
-            if(!is_digits && !is_tail && !is_ssp4) {
-                notify(internet_
-                    ? tr(L"4桁のコードを入力するか、招待テキストをすべて貼り付けてください",L"Enter 4 digits or paste the entire invite text.")
-                    : tr(L"同じネットワークで発行した4桁のコードを入力してください",L"Enter the 4-digit code from your local network."));
-                SetFocus(code_);SendMessageW(code_,EM_SETSEL,0,-1);break;
-            }
+        if(accepting_code()) {
+            const auto code=input_text(code_);
+            if(!valid_request_code(code)) {invalid_request_code();break;}
             if(preview_){preview_=false;engine_.preview(0);main_.paint.clear_video();}
-            const bool use_internet=internet_ && !is_tail;
-            last_host_=false;last_internet_=internet_;quick_invite_=is_ssp4;
-            engine_.connect(code,use_internet);SetWindowTextW(code_,L"");sync_edit_font(code_);
+            last_host_=false;last_internet_=internet_;
+            engine_.connect(code,internet_);SetWindowTextW(code_,L"");
         }break;
     case Command::CopyCode:
         if(state==State::Listening) {
-            if(current_invitation())
-                notify(copy_text(main_.hwnd,snap_.code)?
-                    (snap_.code.size()>4?
-                        tr(L"招待テキストをコピーしました。信頼できる相手だけに送ってください",
-                           L"Invite text copied. Share only with someone you trust."):
-                        tr(L"コードをコピーしました。信頼できる相手だけに伝えてください",
-                           L"Code copied. Share only with someone you trust.")):
+            if(current_request_code())
+                notify(code_clipboard_.write(main_.hwnd,snap_.code)?
+                    tr(L"コードをコピーしました。信頼できる相手にだけ伝えてください",
+                       L"Code copied. Share only with someone you trust."):
                     tr(L"コピーできませんでした",L"Could not copy."));
-            else {tick();notify(tr(L"このコードまたは招待テキストはもう使えません",L"This code or invite text is no longer valid."));}
+            else {tick();notify(tr(L"このリクエストコードはもう使えません",L"This request code is no longer valid."));}
         }break;
     case Command::PermitInk:
         if(pending() || (host() && overlay_ok_))grants_.ink=!grants_.ink;

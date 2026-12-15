@@ -37,9 +37,6 @@ from the OS. Use of OS codecs does not grant a separate worldwide H.264
 patent license. Check commercial distribution obligations and applicable
 Inno Setup terms before publishing. 
 
-## cloudflared 2026.12.0
-The unmodified Cloudflare cloudflared Windows helper is distributed under Apache-2.0. See CLOUDFLARED-LICENSE.txt and PROVENANCE-CLOUDFLARED.txt.
-
 ## NVIDIA video encoder API header
 
 SherScreenPro compiles against nvEncodeAPI.h from

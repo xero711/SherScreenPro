@@ -2,7 +2,7 @@
 #Requires -Version 7.2
 function Get-OfflineCases {
     # The name alone is not enough: validate binary and argument vector before running.
-    # No manual probes (public broker, tunnel, live adapters, capture or OS input) belong here.
+    # No manual probes (public broker, live adapters, capture or OS input) belong here.
     return [ordered]@{
         annotation='annotation_test'
         input_policy='input_policy_test'
@@ -13,15 +13,12 @@ function Get-OfflineCases {
         latency_control='latency_test'
         video_policy='video_policy_test'
         wan_public_sdp='wan_sdp_test'
-        wan_envelope_conformance='jwe_conformance_test'
         webrtc_direct_loopback='peer_test'
         invitation_loopback='rendezvous_test'
         deny_lifecycle='deny_lifecycle_test'
         lan_pairing='lan_pairing_test'
         tcp_relay_loopback='relay_test'
-        quick_http_loopback='quick_http_test'
         wan_code_loopback='wan_code_test'
-        quick_pair_selection='quick_pair_test'
         broker_retry_policy='broker_retry_test'
         native_capture_scope='native_ui_test --capture-only'
         native_capture_layout='native_ui_test --capture-layout'

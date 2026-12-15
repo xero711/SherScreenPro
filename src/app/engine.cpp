@@ -31,13 +31,10 @@ void Engine::Impl::start(Begin b) {
     std::lock_guard g(lock);
     if(launch||!(state.state==State::Idle||state.state==State::Error))return;
     if(!b.host){
-        while(!b.code.empty()&&(b.code.front()==L' '||b.code.front()==L'\t'||b.code.front()==L'\r'||b.code.front()==L'\n'))
-            b.code.erase(b.code.begin());
-        while(!b.code.empty()&&(b.code.back()==L' '||b.code.back()==L'\t'||b.code.back()==L'\r'||b.code.back()==L'\n'))
-            b.code.pop_back();
-        for(wchar_t& ch:b.code){if(ch>=L'０'&&ch<=L'９')ch=static_cast<wchar_t>(L'0'+(ch-L'０'));}
+        // Reject the entire input before publishing a request to the worker.
+        // A longer string must never be trimmed or truncated into a valid code.
         if(!net::valid_connect_code(b.code)){
-            clear_session(State::Error,L"4桁のコードを入力するか、招待テキストを貼り付けてください。 / Enter a 4-digit code or paste the invite text.");return;
+            clear_session(State::Error,L"4桁のリクエストコードを入力してください。 / Enter the 4-digit request code.");return;
         }
         auto t=millis();
         while(!searches.empty()&&t-searches.front()>=30000)searches.pop_front();
@@ -120,36 +117,33 @@ void Engine::Impl::main(std::stop_token stop){
         }
         std::wstring failure;
         bool directUnavailable=false;
-        const bool directOnlyRequest=b.internet&&!b.quick_tunnel&&(b.host||net::valid_invitation(b.code));
         try{Apartment a;serve(b,token);}
         catch(const std::exception& e){
             if(!token.stop_requested()) {
                 std::string_view text=e.what();
-                directUnavailable=directOnlyRequest&&(text=="ICE direct connection failed"||text=="ICE public route unavailable");
-                if(text.find("duplicate")!=text.npos)failure=L"コードが重複しました。新しいコードを発行してください。 / This code is already in use. Create a new code.";
-                else if(text=="broker missing")failure=L"コードが無効か接続準備中です。共有側に再発行を依頼してください。 / Code unavailable or in use. Ask the host for a new code.";
-                else if(text=="broker expired")failure=L"コードの有効期限が切れました。新しいコードで接続してください。 / This code has expired. Connect with a new code.";
+                directUnavailable=b.internet&&(text=="ICE direct connection failed"||text=="ICE public route unavailable");
+                if(text.find("duplicate")!=text.npos)failure=L"コードが重複しました。新しいリクエストコードを生成してください。 / This code is already in use. Generate a new request code.";
+                else if(text=="broker missing")failure=L"コードが無効か使用中です。共有する人に新しいリクエストコードを確認してください。 / Code unavailable or in use. Ask the host for a new request code.";
+                else if(text=="broker expired")failure=L"リクエストコードの有効期限が切れました。新しいコードでやり直してください。 / This request code has expired. Try again with a new code.";
                 else if(text=="broker throttled"||text.find("rate limited")!=text.npos)failure=L"試行回数の上限です。少し待ってからもう一度お試しください。 / Too many attempts. Wait a moment and try again.";
-                else if(text=="broker disabled")failure=L"インターネット用の4桁サーバーは未設定です。招待テキストを使ってください。 / Internet codes are not configured. Use invite text.";
+                else if(text=="broker disabled")failure=L"インターネット接続用のコード発行先が未設定です。同じネットワーク内なら「同じネットワーク」を選んでください。 / Internet codes are not configured. Select Local network if both PCs are on the same network.";
                 else if(text=="broker offline"||text.find("Rendezvous unavailable")!=text.npos)failure=L"サーバーに接続できません。インターネット接続を確認してください。 / Cannot reach the server. Check your internet connection.";
                 else if(text.starts_with("broker "))failure=L"接続情報を確認できません。両方のPCを最新版に更新してください。 / Cannot verify connection details. Update the app on both PCs.";
-                else if(text.find("quick tunnel busy")!=text.npos)failure=L"Cloudflareの利用回数の上限です。数分後に招待テキストを作り直してください。 / Cloudflare rate limit reached. Create new invite text in a few minutes.";
-                else if(text.find("quick tunnel")!=text.npos)failure=L"招待用の一時トンネルを開けません。インターネット接続を確認してください。 / Cannot open a temporary tunnel. Check your internet connection.";
-                else if(text.find("code not found")!=text.npos)failure=L"コードが見つからないか期限切れです。新しいコードで接続してください。 / Code not found or expired. Connect with a new code.";
+                else if(text.find("code not found")!=text.npos)failure=L"コードが見つからないか期限切れです。新しいリクエストコードでやり直してください。 / Code not found or expired. Try again with a new request code.";
                 else if(text.find("locator")!=text.npos)failure=L"同じネットワークに相手が見つかりません。別の場所なら「インターネット」を選んでください。 / No local peer found. For other networks, select Internet on both PCs.";
                 else if(text.find("port unavailable")!=text.npos)failure=L"別の共有が待機中の場合は、そちらを停止してからお試しください。 / Local port in use. Stop any other pending shares and try again.";
-                else if(text=="comparison protocol mismatch")failure=L"相手を確認できません。両方のPCで同じバージョン（0.6.3以降）をお使いください。 / Cannot verify the peer. Use the same version on both PCs (0.6.3 or later).";
+                else if(text=="comparison protocol mismatch")failure=L"相手を確認できません。両方のPCでアプリを最新版に更新してください。 / Cannot verify the peer. Update the app on both PCs.";
                 else if(text.find("comparison")!=text.npos)failure=L"確認が完了しませんでした。通話などで全組を照合し、違う場合や不明な場合は中止してください。 / Verification failed. Compare every group by voice. Cancel if different or unsure.";
                 else if(text=="approval expired")failure=L"共有側の承認が時間内に完了しませんでした。 / The host did not approve sharing in time.";
                 else if(text=="session time limit")failure=L"共有時間の上限に達しました。 / Sharing time limit reached.";
-                else if(text=="connection interrupted")failure=L"通信が途切れました。新しいコードか招待テキストで接続してください。 / Connection interrupted. Reconnect with a new code or new invite text.";
-                else if(text.find("expired")!=text.npos)failure=L"有効期限が切れました。新しいコードか招待テキストで接続してください。 / Invitation expired. Use a new code or new invite text.";
+                else if(text=="connection interrupted")failure=L"通信が途切れました。新しいリクエストコードでやり直してください。 / Connection interrupted. Try again with a new request code.";
+                else if(text.find("expired")!=text.npos)failure=L"有効期限が切れました。新しいリクエストコードでやり直してください。 / Request code expired. Try again with a new code.";
                 else if(text=="120 fps video processing failed")failure=L"120 FPSで映像を処理できません。1080pで120 FPS、または60 FPSをお試しください。 / 120 FPS video failed. Try 1080p at 120 FPS, or reduce the frame rate to 60 FPS.";
                 else if(text.find("video")!=text.npos||text.find("capture")!=text.npos)failure=L"映像処理が停止しました。画質設定を確認してから再接続してください。 / Video processing stopped. Check your video settings and reconnect.";
                 else if(text.find("HUD")!=text.npos)failure=L"共有バーを表示できません。 / The sharing bar is unavailable.";
-                else if(text.find("relay")!=text.npos)failure=L"中継に接続できません。両方のPCを最新版に更新し、招待テキストを作り直してください。 / Relay failed. Update both PCs and create new invite text.";
-                else if(text=="ICE direct route lost")failure=L"直接接続が切れました。新しいコードか招待テキストで接続してください。 / Direct connection lost. Reconnect with a new code or new invite text.";
-                else if(directUnavailable)failure=L"直接接続できません。共有側で「コードでつながらないとき」を開いてください。 / Direct connection failed. Ask the host to open “Code not working?”";
+                else if(text.find("relay")!=text.npos)failure=L"中継に接続できません。ネットワークを確認し、新しいコードでやり直してください。 / Relay unavailable. Check the network and retry with a new code.";
+                else if(text=="ICE direct route lost")failure=L"直接接続が切れました。新しいリクエストコードでやり直してください。 / Direct connection lost. Try again with a new request code.";
+                else if(directUnavailable)failure=L"直接接続できません。両方のPCのネットワークを確認し、新しいコードでやり直してください。 / Direct connection failed. Check both networks and retry with a new code.";
                 else if(text.find("ICE")!=text.npos)failure=L"接続を確立できません。両方のPCのネットワーク接続を確認してください。 / Connection failed. Check the network connection on both PCs.";
                 else if(text.find("private")!=text.npos)failure=L"両方のPCが同じプライベートネットワークに接続されているか確認してください。 / Check that both PCs are on the same private network.";
                 else failure=L"接続できないか、接続が終了しました。 / Connection unavailable or closed.";
@@ -301,8 +295,8 @@ Snapshot Engine::snapshot()const{
     return out;
 }
 void Engine::preview(uint64_t selected){p_->set_preview(selected);}
-void Engine::listen(bool internet,bool quick_tunnel){p_->start({true,{},internet,quick_tunnel});}
-void Engine::connect(std::wstring code,bool internet){p_->start({false,std::move(code),internet,false});}
+void Engine::listen(bool internet){p_->start({true,{},internet});}
+void Engine::connect(std::wstring code,bool internet){p_->start({false,std::move(code),internet});}
 void Engine::confirm_match(const std::wstring& shown){
     std::lock_guard g(p_->lock);
     auto& s=p_->state;

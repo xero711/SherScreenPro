@@ -19,8 +19,11 @@ struct Message { Lane lane; uint64_t arrived; std::vector<uint8_t> data; };
 struct PeerState;
 class Peer final {
 public:
-    // A private loopback transport the WebRTC stack talks to instead of the
-    // network (the encrypted TCP relay). Quiesced before RTC/socket teardown.
+    // The default broker has no relay. TURN is limited to a configured custom
+    // broker. LAN never gathers external candidates.
+    enum class Route : uint8_t { Lan, Broker, CustomBroker };
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
+    // Synthetic shaping fixtures only; never part of the shipping transport.
     struct Attachment {
         virtual ~Attachment()=default;
         virtual bool alive() const noexcept=0;
@@ -32,15 +35,17 @@ public:
         std::function<void()> broken;              // set by attach_relay(), before start
     };
 private:
-    std::shared_ptr<PeerState> state_;
     std::shared_ptr<Attachment> relay_;
+#endif
+private:
+    std::shared_ptr<PeerState> state_;
     int pc_{-1};
-    bool tail_{},wan_{},allow_private_wan_{},has_relay_{};
+    bool wan_{},custom_broker_{},has_relay_{};
     std::string lan_here_,lan_there_;
     std::array<int,lanes> channels_{-1,-1,-1,-1,-1,-1};
     void clear() noexcept;
 public:
-    explicit Peer(const std::string& bind,bool wan=false,bool allow_private_wan=false);
+    explicit Peer(const std::string& bind,Route path=Route::Lan);
     ~Peer();
     Peer(const Peer&)=delete;
     Peer& operator=(const Peer&)=delete;
@@ -50,16 +55,21 @@ public:
     void remote(bool offer,const std::string& sdp,const std::string& expectedIp);
     void remote_wan(bool offer,const std::string& sdp);
     bool direct_wan() const;
-    // Relay peers must be created with the "127.0.0.1" binding.
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
+    // Test peers must be created with the "127.0.0.1" binding.
     void attach_relay(std::shared_ptr<Attachment> link);
     bool relayed() const;
+#endif
     void pin_lan(std::string here,std::string there);
     bool valid_active_route() const;
-    bool is_wan() const noexcept {return wan_||relay_!=nullptr;}
-    bool is_relayed() const noexcept {return relay_!=nullptr;}
-    bool video_wan() const noexcept {return is_wan()||tail_;}
-    bool video_relay() const;  // includes TURN as well as the Quick Tunnel bridge
-    const Attachment* relay_attachment() const noexcept {return relay_.get();} // diagnostics only
+    bool is_wan() const noexcept {
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
+        if(relay_)return true;
+#endif
+        return wan_;
+    }
+    bool video_wan() const noexcept {return is_wan();}
+    bool video_relay() const;
     bool has_relay() const noexcept {return has_relay_;}
     bool ready() const;
     bool failed() const;
@@ -73,7 +83,6 @@ public:
     // lane when the limit allows; messages remain FIFO within each lane.
     void drain(std::vector<Message>& out,size_t limit,DrainPolicy policy=DrainPolicy::Priority);
     bool direct(const std::string& localIp,const std::string& peerIp)const;
-    void mark_tailscale(){tail_=true;}
     std::wstring route() const;
     void wait(unsigned milliseconds) const;
     void notify() const;

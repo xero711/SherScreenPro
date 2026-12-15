@@ -780,12 +780,13 @@ void Engine::Impl::serve(Begin& b,std::stop_token token) {
     } scrub{b.code};
     const auto readyFor=[&](const net::ReadyInfo& info){
         std::lock_guard g(lock);if(token.stop_requested()||state.state!=State::Connecting)return;
+        demand(net::valid_connect_code(info.code)&&info.remaining_ms&&info.remaining_ms<=120000u,"invalid request code");
         state.code=info.code;state.wan_ready=info.wan_ready;
         state.state=State::Listening;expires=millis()+info.remaining_ms;
     };
     const auto confirm=[&](const auto& shown,const auto& remote){return match(shown,remote,token);};
     const auto phase=[&](net::Phase current){connection_phase(static_cast<ConnectPhase>(current),token);};
-    auto connected=net::introduce_unified(b.host,b.code,token,readyFor,confirm,phase,fixture,b.internet,b.quick_tunnel);
+    auto connected=net::introduce_unified(b.host,b.code,token,readyFor,confirm,phase,fixture,b.internet);
     if(token.stop_requested())return;
     {
         std::lock_guard g(lock);

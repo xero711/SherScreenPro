@@ -71,8 +71,6 @@
     <ClInclude Include="src\renderer\surface.h"><Filter>renderer</Filter></ClInclude>
     <ClCompile Include="src\security\channel.cpp"><Filter>security</Filter></ClCompile>
     <ClInclude Include="src\security\channel.h"><Filter>security</Filter></ClInclude>
-    <ClCompile Include="src\security\jwe.cpp"><Filter>security</Filter></ClCompile>
-    <ClInclude Include="src\security\jwe.h"><Filter>security</Filter></ClInclude>
     <ClInclude Include="src\security\random.h"><Filter>security</Filter></ClInclude>
     <ClCompile Include="src\signaling\broker.cpp"><Filter>signaling</Filter></ClCompile>
     <ClInclude Include="src\signaling\broker.h"><Filter>signaling</Filter></ClInclude>
@@ -81,15 +79,10 @@
     <ClInclude Include="src\signaling\pairing.h"><Filter>signaling</Filter></ClInclude>
     <ClInclude Include="src\signaling\poll_http.h"><Filter>signaling</Filter></ClInclude>
     <ClInclude Include="src\signaling\poll_retry.h"><Filter>signaling</Filter></ClInclude>
-    <ClCompile Include="src\signaling\quick_http.cpp"><Filter>signaling</Filter></ClCompile>
-    <ClInclude Include="src\signaling\quick_http.h"><Filter>signaling</Filter></ClInclude>
-    <ClCompile Include="src\signaling\quick_pair.cpp"><Filter>signaling</Filter></ClCompile>
-    <ClInclude Include="src\signaling\quick_pair.h"><Filter>signaling</Filter></ClInclude>
     <ClCompile Include="src\signaling\rendezvous.cpp"><Filter>signaling</Filter></ClCompile>
     <ClInclude Include="src\signaling\rendezvous.h"><Filter>signaling</Filter></ClInclude>
     <ClCompile Include="src\signaling\wan_code.cpp"><Filter>signaling</Filter></ClCompile>
     <ClInclude Include="src\signaling\wan_code.h"><Filter>signaling</Filter></ClInclude>
-    <ClInclude Include="src\signaling\wan_invite.h"><Filter>signaling</Filter></ClInclude>
     <ClInclude Include="src\signaling\wan_sdp.h"><Filter>signaling</Filter></ClInclude>
     <ClCompile Include="src\signaling\wan.cpp"><Filter>signaling</Filter></ClCompile>
     <ClCompile Include="src\ui\actions.cpp"><Filter>ui</Filter></ClCompile>

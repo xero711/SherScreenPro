@@ -334,6 +334,10 @@ bool Shell::key(WPARAM k,LPARAM l,bool from_edit) {
         return control_key(WM_KEYDOWN,k,l);
     }
     if(k==VK_TAB) {focus_step(key_down(VK_SHIFT)?-1:1);return true;}
+    if(!from_edit && k==L'C' && key_down(VK_CONTROL) && request_code_ready()) {
+        if(!repeat)command(Command::CopyCode,main_);
+        return true;
+    }
     if(from_edit) {
         if(k==L'A' && key_down(VK_CONTROL)) {SendMessageW(GetFocus(),EM_SETSEL,0,-1);return true;}
         if(k!=VK_RETURN || composing_)return false;
@@ -358,13 +362,21 @@ LRESULT CALLBACK Shell::edit(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PT
     auto* self=reinterpret_cast<Shell*>(data);
     if(h==self->out_code_ || h==self->code_) {
         const bool ctrl=key_down(VK_CONTROL);
+        if(h==self->code_) {
+            // Validate before EDIT can reduce a multiline or overlong paste to four digits.
+            if(msg==WM_PASTE || (msg==WM_KEYDOWN &&
+               ((ctrl && w==L'V') || (w==VK_INSERT && key_down(VK_SHIFT))))) {
+                if(msg==WM_PASTE || !(l&(1ll<<30)))self->paste_request_code();
+                return 0;
+            }
+            if(msg==WM_CHAR && w==22)return 0; // Ctrl+V was handled in WM_KEYDOWN.
+        }
         const bool cut=msg==WM_CUT || (msg==WM_KEYDOWN &&
             ((ctrl && w==L'X') || (w==VK_DELETE && key_down(VK_SHIFT))));
         const bool copy=msg==WM_COPY || (msg==WM_KEYDOWN && ctrl && (w==L'C' || w==VK_INSERT));
         if(cut || copy) {
             if(h==self->out_code_) {
                 // The normal button and keyboard/context-menu copy must recheck expiry alike.
-                // Never copy only the visible prefix of a horizontally scrolled invitation.
                 if(copy)self->command(Command::CopyCode,self->main_);
                 return 0;
             }
@@ -372,7 +384,7 @@ LRESULT CALLBACK Shell::edit(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PT
             SendMessageW(h,EM_GETSEL,reinterpret_cast<WPARAM>(&a),reinterpret_cast<LPARAM>(&b));
             const auto value=input_text(h);
             if(b>a && b<=value.size() &&
-               copy_text(self->main_.hwnd,std::wstring_view(value).substr(a,b-a)) &&
+               self->code_clipboard_.write(self->main_.hwnd,std::wstring_view(value).substr(a,b-a)) &&
                cut && h==self->code_) SendMessageW(h,EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(L""));
             return 0;
         }
@@ -520,7 +532,7 @@ LRESULT Shell::message(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         break;
     case WM_COMMAND:
         if(main && HIWORD(w)==EN_CHANGE && reinterpret_cast<HWND>(l)==code_) {
-            sync_edit_font(code_);
+            if(accepting_code())notice_.clear();
             main_.invalidate();
             return 0;
         }

@@ -82,8 +82,8 @@ public:
     Snapshot snapshot() const;
     // Host explicitly requests selected-monitor preview only. Async, available via snapshot.frame while not sharing.
     void preview(uint64_t selected_id); // 0 stops preview
-    void listen(bool internet=false,bool quick_tunnel=false);
-    void connect(std::wstring code,bool internet=false); // four digits (LAN/Internet), SSP4 invite, or Tailscale
+    void listen(bool internet=false);
+    void connect(std::wstring code,bool internet=false); // Exactly four ASCII digits, including leading zeros, on LAN and Internet.
     void confirm_match(const std::wstring& shown); // must match this live comparison
     void approve(uint64_t selected_id, Permissions, Quality);
     void deny();

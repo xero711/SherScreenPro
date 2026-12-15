@@ -5,10 +5,9 @@ param(
   [Parameter(Mandatory)][string]$MicrosoftCrtDirectory,
   [Parameter(Mandatory)][string[]]$Notices,
   [string]$OpenSslRuntimeDirectory,
-  [string]$CloudflaredExecutable,
   [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedRtcSha256,
   [switch]$PrebuiltEvaluationOnly,
-  [ValidatePattern('^[0-9]+(\.[0-9]+){2}$')][string]$Version = '0.1.0'
+  [ValidatePattern('^[0-9]+(\.[0-9]+){2}$')][string]$Version = '1.0.2'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -63,12 +62,6 @@ foreach ($name in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
     throw "Invalid signature for Microsoft CRT file: $name"
   }
   $sources.Add($name,$path)
-}
-if ($CloudflaredExecutable) {
-  $helper=Get-Item -LiteralPath $CloudflaredExecutable
-  $helperHash='D0E5EA55D46D0D28E5B55029F5A960B08751594634EB75E43652AEEB0082BCBA'
-  if ($helper.PSIsContainer -or (Get-FileHash -Algorithm SHA256 -LiteralPath $helper.FullName).Hash -cne $helperHash) { throw 'Cloudflare release digest mismatch.' }
-  $sources.Add('cloudflared.exe',$helper.FullName)
 }
 foreach ($notice in $Notices) {
   $f = Get-Item -LiteralPath $notice

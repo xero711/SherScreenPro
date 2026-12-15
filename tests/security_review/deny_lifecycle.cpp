@@ -56,6 +56,23 @@ void lifecycle() {
     Engine host, guest;
     require(safe_snapshot(host).state == State::Idle && safe_snapshot(guest).state == State::Idle,
             "new engine not idle");
+    // The public Engine API must reject a complete malformed submission
+    // synchronously. Repeated malformed input cannot exhaust valid requests.
+    const std::wstring invalid[]{
+        L"SSP4 demo-test.trycloudflare.com AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA",
+        L"100.100.10.1 0142",L"012",L"01234",L" 0123",L"0123 ",L"0123\n",
+        L"0123-extra",L"123a",L"１２３４",std::wstring(L"0123\0more",9)
+    };
+    for(const auto& text:invalid){
+        guest.connect(text);
+        const auto rejected=safe_snapshot(guest);
+        require(rejected.state==State::Error && rejected.phase==ConnectPhase::None &&
+                rejected.message.find(L"4-digit request code")!=std::wstring::npos &&
+                !rejected.session && rejected.peer.empty() && rejected.comparison.empty(),
+                "non-code input reached a connection attempt");
+        guest.disconnect();
+        require(safe_snapshot(guest).state==State::Idle,"failed submission not reset");
+    }
     std::wstring previous;
     for (int round = 0; round < 3; ++round) {
         host.listen();
@@ -64,7 +81,7 @@ void lifecycle() {
         }, "loopback invitation unavailable");
         auto a = safe_snapshot(host);
         require(a.host && a.code.size()==4 &&
-                net::valid_invitation(a.code) && a.remaining_seconds > 0 &&
+                net::valid_connect_code(a.code) && a.remaining_seconds > 0 &&
                 a.remaining_seconds <= 120 && a.code != previous,
                 "expected a fresh, expiring loopback invitation");
         previous = a.code;
@@ -108,7 +125,7 @@ void expiry() {
         return h.state==State::Listening;
     },"invitation unavailable");
     auto invitation=safe_snapshot(host);
-    require(net::valid_invitation(invitation.code),"invalid locator");
+    require(net::valid_connect_code(invitation.code),"invalid locator");
     guest.connect(invitation.code);
     match_both(host,guest);
     until(host,guest,[](const Snapshot& h,const Snapshot& g){
@@ -123,7 +140,7 @@ void expiry() {
     },"second invitation unavailable");
     const auto issued=Clock::now();
     const auto spare=safe_snapshot(unused);
-    require(net::valid_invitation(spare.code)&&invitation.code!=spare.code,"locator not rotated");
+    require(net::valid_connect_code(spare.code)&&invitation.code!=spare.code,"locator not rotated");
     long long negotiation_ms = -1, invitation_ms = -1;
     while (Clock::now() - issued < 132s) {
         const auto h = safe_snapshot(host), g = safe_snapshot(guest), u = safe_snapshot(unused);

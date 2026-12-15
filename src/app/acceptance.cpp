@@ -51,8 +51,8 @@ bool ControlledTest::run(std::ostream& out,bool benchmark,unsigned durationSecon
         Engine host(Engine::FixtureTag{}),guest(Engine::FixtureTag{});
         auto started=now();
         host.listen();
-        until([&]{auto s=host.snapshot();check_state(s);return s.state==State::Listening&&!s.code.empty();},10000,"host invitation timeout");
-        demand(net::valid_invitation(host.snapshot().code),"expected only four digits");
+        until([&]{auto s=host.snapshot();check_state(s);return s.state==State::Listening&&!s.code.empty();},10000,"host request code timeout");
+        demand(net::valid_connect_code(host.snapshot().code),"expected only four digits");
         guest.connect(host.snapshot().code);
         auto pair=[&](){
             auto a=host.snapshot(),b=guest.snapshot();check_state(a);check_state(b);return std::make_pair(std::move(a),std::move(b));

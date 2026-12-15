@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SherScreenPro VERSION 1.0.1 LANGUAGES CXX)
+project(SherScreenPro VERSION 1.0.2 LANGUAGES CXX)
 if (NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use MSVC x64 on Windows")
 endif()
@@ -46,7 +46,7 @@ add_test(NAME annotation COMMAND annotation_test)
 add_executable(input_policy_test tests/security_review/input_policy_tests.cpp)
 add_test(NAME input_policy COMMAND input_policy_test)
 
-add_library(transport STATIC src/network/peer.cpp src/network/relay.cpp src/security/channel.cpp)
+add_library(transport STATIC src/network/peer.cpp src/security/channel.cpp)
 target_link_libraries(transport PUBLIC "${RTC}/lib/datachannel.lib" "${RTC}/lib/libssl.lib" "${RTC}/lib/libcrypto.lib" bcrypt ws2_32 iphlpapi)
 add_executable(peer_test tests/peer_test.cpp)
 target_link_libraries(peer_test PRIVATE transport)
@@ -57,10 +57,10 @@ add_test(NAME peer_batch COMMAND peer_batch_test)
 
 set(SHER_BROKER_ORIGIN "https://sherscreenpro-rendezvous.g026g1048.workers.dev" CACHE STRING "Pinned v5 signaling HTTPS origin")
 set(SHER_BROKER_UNTIL "0" CACHE STRING "Broker expiry unix timestamp (0 = permanent)")
-target_sources(transport PRIVATE src/signaling/rendezvous.cpp src/signaling/wan.cpp src/signaling/pairing.cpp src/signaling/quick_pair.cpp
-  src/signaling/wan_code.cpp src/signaling/quick_http.cpp src/signaling/broker.cpp src/security/jwe.cpp)
+target_sources(transport PRIVATE src/signaling/rendezvous.cpp src/signaling/wan.cpp src/signaling/pairing.cpp
+  src/signaling/wan_code.cpp src/signaling/broker.cpp)
 target_compile_definitions(transport PRIVATE SHER_BROKER_ORIGIN="${SHER_BROKER_ORIGIN}" SHER_BROKER_UNTIL=${SHER_BROKER_UNTIL}ULL)
-target_link_libraries(transport PUBLIC winhttp crypt32 advapi32 dnsapi)
+target_link_libraries(transport PUBLIC winhttp crypt32 advapi32)
 add_executable(rendezvous_test tests/rendezvous_test.cpp)
 target_link_libraries(rendezvous_test PRIVATE transport)
 copy_rtc(rendezvous_test)
@@ -87,12 +87,6 @@ target_link_libraries(SherScreenPro PRIVATE shell engine delayimp)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT SherScreenPro)
 target_link_options(SherScreenPro PRIVATE /DELAYLOAD:datachannel.dll /DELAYLOAD:libssl-3-x64.dll /DELAYLOAD:libcrypto-3-x64.dll /DELAYLOAD:PDH.dll)
 copy_rtc(SherScreenPro)
-set(SHER_CLOUDFLARED "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cloudflared/bin/cloudflared.exe")
-if(EXISTS "${SHER_CLOUDFLARED}")
-  check_binary(../../cloudflared/bin/cloudflared.exe d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba)
-  add_custom_command(TARGET SherScreenPro POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${SHER_CLOUDFLARED}" "$<TARGET_FILE_DIR:SherScreenPro>/cloudflared.exe")
-endif()
 add_test(NAME product_session COMMAND SherScreenPro --self-test)
 set_tests_properties(product_session PROPERTIES TIMEOUT 90)
 
@@ -135,28 +129,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_present_test.cpp")
   set_tests_properties(gpu_present PROPERTIES TIMEOUT 35 RESOURCE_LOCK gpu_media SKIP_RETURN_CODE 77)
 endif()
 
+# The packet shaping bridge is test-only. It cannot be linked to the client
+# and has no public dialing code or helper process.
+add_library(loopback_bridge STATIC src/network/peer.cpp src/network/relay.cpp src/signaling/wan_code.cpp)
+target_compile_definitions(loopback_bridge PUBLIC SHER_LOOPBACK_BRIDGE_TEST)
+target_link_libraries(loopback_bridge PUBLIC "${RTC}/lib/datachannel.lib" bcrypt ws2_32 iphlpapi winhttp advapi32)
 add_executable(relay_test tests/relay_test.cpp)
-target_link_libraries(relay_test PRIVATE transport)
+target_link_libraries(relay_test PRIVATE loopback_bridge)
 copy_rtc(relay_test)
 add_test(NAME tcp_relay_loopback COMMAND relay_test)
 set_tests_properties(tcp_relay_loopback PROPERTIES TIMEOUT 60)
 
-# Manual, networked: real Cloudflare quick tunnel between two in-process peers.
-# Not a ctest (needs the bundled cloudflared.exe and Internet access).
-# Built from the same sources with SHER_RELAY_PROBE, which only this target defines:
-# it lets the probe suppress direct UDP routes to exercise the relay on one PC.
-add_executable(relay_probe tests/relay_probe.cpp src/network/peer.cpp src/network/relay.cpp src/security/channel.cpp
-  src/signaling/rendezvous.cpp src/signaling/wan.cpp src/signaling/pairing.cpp src/signaling/quick_pair.cpp src/signaling/wan_code.cpp src/signaling/quick_http.cpp
-  src/signaling/broker.cpp src/security/jwe.cpp)
-target_compile_definitions(relay_probe PRIVATE SHER_RELAY_PROBE SHER_BROKER_ORIGIN="${SHER_BROKER_ORIGIN}" SHER_BROKER_UNTIL=${SHER_BROKER_UNTIL}ULL)
-target_link_libraries(relay_probe PRIVATE "${RTC}/lib/datachannel.lib" "${RTC}/lib/libssl.lib" "${RTC}/lib/libcrypto.lib"
-  bcrypt ws2_32 iphlpapi winhttp crypt32 advapi32 dnsapi)
-copy_rtc(relay_probe)
-
 # Manual: video frame delay through the real SCTP/DTLS stack over a shaped
 # in-memory link (rate, delay, buffer depth, loss); 0.6.0 vs 0.6.1 sender logic.
 add_executable(link_probe tests/link_probe.cpp)
-target_link_libraries(link_probe PRIVATE transport winmm)
+target_link_libraries(link_probe PRIVATE loopback_bridge winmm)
 copy_rtc(link_probe)
 
 add_executable(wan_transport_probe tests/wan_transport_probe.cpp)
@@ -167,13 +154,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/security_review/wan_sdp.cpp")
   add_executable(wan_sdp_test tests/security_review/wan_sdp.cpp)
   add_test(NAME wan_public_sdp COMMAND wan_sdp_test)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/quick_http_test.cpp")
-  add_executable(quick_http_test tests/quick_http_test.cpp src/signaling/quick_http.cpp)
-  target_compile_definitions(quick_http_test PRIVATE SHER_QUICK_HTTP_TESTING)
-  target_link_libraries(quick_http_test PRIVATE winhttp ws2_32 bcrypt)
-  add_test(NAME quick_http_loopback COMMAND quick_http_test)
-  set_tests_properties(quick_http_loopback PROPERTIES TIMEOUT 40)
-endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/wan_code_test.cpp")
   add_executable(wan_code_test tests/wan_code_test.cpp src/signaling/wan_code.cpp)
   target_compile_definitions(wan_code_test PRIVATE SHER_WAN_CODE_TESTING)
@@ -181,24 +161,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/wan_code_test.cpp")
   add_test(NAME wan_code_loopback COMMAND wan_code_test)
   set_tests_properties(wan_code_loopback PROPERTIES TIMEOUT 40)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/security_review/jwe_conformance.cpp")
-  add_executable(jwe_conformance_test tests/security_review/jwe_conformance.cpp)
-  target_link_libraries(jwe_conformance_test PRIVATE transport)
-  copy_rtc(jwe_conformance_test)
-  add_test(NAME wan_envelope_conformance COMMAND jwe_conformance_test)
-endif()
-# Local-only test build of the exact Quick selection path with public dialing
-# replaced at compile time by a bounded loopback HTTP/WebSocket fixture.
-add_executable(quick_pair_test tests/quick_pair_test.cpp src/signaling/quick_pair.cpp
-  src/signaling/quick_http.cpp src/signaling/pairing.cpp src/security/jwe.cpp
-  src/network/relay.cpp src/network/peer.cpp src/signaling/wan_code.cpp src/signaling/rendezvous.cpp
-  src/security/channel.cpp)
-target_compile_definitions(quick_pair_test PRIVATE SHER_QUICK_HTTP_TESTING)
-target_link_libraries(quick_pair_test PRIVATE "${RTC}/lib/datachannel.lib" "${RTC}/lib/libssl.lib" "${RTC}/lib/libcrypto.lib"
-  bcrypt ws2_32 iphlpapi winhttp crypt32 advapi32 dnsapi)
-copy_rtc(quick_pair_test)
-add_test(NAME quick_pair_selection COMMAND quick_pair_test)
-set_tests_properties(quick_pair_selection PROPERTIES TIMEOUT 90)
 add_executable(input_lease_test tests/input_lease_test.cpp)
 add_test(NAME input_lease COMMAND input_lease_test)
 

@@ -110,24 +110,29 @@ void tune_sctp(int profile){
     (void)rtcSetSctpSettings(&s);
     sctp_tuned=true;
 }
-Peer::Peer(const std::string& bind,bool wan,bool allow_private_wan)
-    :state_(std::make_shared<PeerState>()),wan_(wan),allow_private_wan_(wan && allow_private_wan){
+Peer::Peer(const std::string& bind,Route path)
+    :state_(std::make_shared<PeerState>()),wan_(path!=Route::Lan),custom_broker_(path==Route::CustomBroker){
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
+    demand(!wan_&&bind=="127.0.0.1","fixture must use loopback");
+#endif
     static std::once_flag once;
     std::call_once(once,[]{rtcInitLogger(RTC_LOG_NONE,nullptr);if(!sctp_tuned)tune_sctp();started=true;});
-    demand(wan||!bind.empty(),"explicit LAN interface required");
+    demand(wan_||!bind.empty(),"explicit LAN interface required");
     std::vector<std::string> owned_servers;
     std::vector<const char*> server_ptrs;
     rtcConfiguration config{};
     config.disableAutoNegotiation=true;
     config.certificateType=RTC_CERTIFICATE_ECDSA;
     config.maxMessageSize=int(message_limit);config.mtu=1200;
-    if(wan){
+    if(wan_){
         owned_servers.emplace_back("stun:stun.cloudflare.com:3478");
         owned_servers.emplace_back("stun:stun.l.google.com:19302");
         owned_servers.emplace_back("stun:stun1.l.google.com:19302");
-        for(auto& turn:wan_code::configured_turn_servers()){
-            owned_servers.push_back(std::move(turn));
-            has_relay_=true;
+        if(custom_broker_){
+            for(auto& turn:wan_code::configured_turn_servers()){
+                owned_servers.push_back(std::move(turn));
+                has_relay_=true;
+            }
         }
         server_ptrs.reserve(owned_servers.size());
         for(const auto& s:owned_servers)server_ptrs.push_back(s.c_str());
@@ -171,12 +176,15 @@ Peer::Peer(const std::string& bind,bool wan,bool allow_private_wan)
 }
 Peer::~Peer(){clear();}
 void Peer::clear()noexcept{
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
     if(relay_)relay_->shutdown(); // never forward into a closed/reused local RTC port
+    relay_.reset();
+#endif
     if(pc_>=0)forget(pc_);
     for(int& c:channels_)if(c>=0){forget(c);rtcDeleteDataChannel(c);c=-1;}
     if(pc_>=0){rtcDeletePeerConnection(pc_);pc_=-1;}
-    relay_.reset();
 }
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
 void Peer::attach_relay(std::shared_ptr<Attachment> link){
     demand(link&&!relay_&&!wan_&&link->port()>=1024&&link->rtc_port()>=1024&&link->owns_local_pair(),
            "invalid relay attachment");
@@ -200,15 +208,18 @@ bool Peer::relayed()const{
     return observed>=1024 && local.ends_with(" typ prflx") &&
            lan::candidate(local,"127.0.0.1",std::to_string(observed),true);
 }
+#endif
 void Peer::pin_lan(std::string here,std::string there){
-    demand(!relay_&&!wan_&&lan_here_.empty()&&lan_there_.empty()&&!here.empty()&&!there.empty()&&
+    demand(!is_wan()&&lan_here_.empty()&&lan_there_.empty()&&!here.empty()&&!there.empty()&&
            ready()&&direct(here,there),"invalid initial LAN route");
     lan_here_=std::move(here);lan_there_=std::move(there);
 }
 bool Peer::valid_active_route() const{
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
     if(relay_)return relayed();
+#endif
     if(wan_)return direct_wan();
-    // Production LAN/Tailscale rendezvous supplies both established endpoints.
+    // Production LAN rendezvous supplies both established endpoints.
     // An unpinned test/early peer is never sufficient for a session grant.
     return !lan_here_.empty()&&!failed()&&direct(lan_here_,lan_there_);
 }
@@ -230,14 +241,19 @@ void Peer::remote(bool offer,const std::string& sdp,const std::string& expectedI
     checked(rtcSetRemoteDescription(pc_,sdp.c_str(),offer?"offer":"answer"),"WebRTC remote description");
 }
 void Peer::remote_wan(bool offer,const std::string& sdp){
-    // Allow remote peer's TURN relay candidates too: in ICE, only one side needs TURN credentials.
-    demand(wan_&&wan::internet_description(sdp,offer,allow_private_wan_,true),"invalid Internet ICE route");
+    // The pinned broker must never enable a relay, even if a TURN URL was
+    // previously configured for an independent self-hosted origin.
+    demand(wan_&&(custom_broker_?wan::internet_description(sdp,offer,false,true):
+                                 wan::description(sdp,offer)),"invalid Internet ICE route");
     checked(rtcSetRemoteDescription(pc_,sdp.c_str(),offer?"offer":"answer"),"WebRTC remote description");
 }
 bool Peer::direct_wan()const{
     char a[1024]{},b[1024]{};
     if(!wan_||rtcGetSelectedCandidatePair(pc_,a,sizeof(a),b,sizeof(b))<0)return false;
-    return wan::internet_selected_candidate(b,allow_private_wan_,true);
+    // Selected candidates can be peer-reflexive and have stack-specific
+    // extensions. Validate the selected pair, not the wire SDP grammar.
+    if(!custom_broker_&&std::string_view(a).find(" typ relay")!=std::string_view::npos)return false;
+    return wan::internet_selected_candidate(b,false,custom_broker_);
 }
 bool Peer::ready()const{return !failed()&&std::all_of(channels_.begin(),channels_.end(),[](int c){return rtcIsOpen(c);});}
 bool Peer::wait_ready(std::stop_token stop,unsigned ms)const{
@@ -289,7 +305,9 @@ bool Peer::direct(const std::string& localIp,const std::string& peerIp)const{
     return lan::candidate(a,localIp,{},true)&&lan::candidate(b,peerIp,{},true);
 }
 bool Peer::video_relay()const{
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
     if(relay_)return true;
+#endif
     if(!wan_)return false;
     char a[1024]{},b[1024]{};
     return rtcGetSelectedCandidatePair(pc_,a,sizeof(a),b,sizeof(b))>=0&&
@@ -297,9 +315,11 @@ bool Peer::video_relay()const{
          std::string_view(b).find(" typ relay")!=std::string_view::npos);
 }
 std::wstring Peer::route()const{
+#ifdef SHER_LOOPBACK_BRIDGE_TEST
     if(relay_)return L"Internet / TCP relay / DTLS";
+#endif
     if(wan_)return video_relay()?L"Internet / Relay / DTLS":L"Internet / P2P / DTLS";
-    return tail_?L"Tailscale / DTLS":L"LAN / P2P / DTLS";
+    return L"LAN / P2P / DTLS";
 }
 void Peer::wait(unsigned ms)const{
     std::unique_lock l(state_->lock);

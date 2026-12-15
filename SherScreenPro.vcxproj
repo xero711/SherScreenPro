@@ -111,8 +111,6 @@
     <ClInclude Include="src\renderer\surface.h" />
     <ClCompile Include="src\security\channel.cpp" />
     <ClInclude Include="src\security\channel.h" />
-    <ClCompile Include="src\security\jwe.cpp" />
-    <ClInclude Include="src\security\jwe.h" />
     <ClInclude Include="src\security\random.h" />
     <ClCompile Include="src\signaling\broker.cpp" />
     <ClInclude Include="src\signaling\broker.h" />
@@ -121,15 +119,10 @@
     <ClInclude Include="src\signaling\pairing.h" />
     <ClInclude Include="src\signaling\poll_http.h" />
     <ClInclude Include="src\signaling\poll_retry.h" />
-    <ClCompile Include="src\signaling\quick_http.cpp" />
-    <ClInclude Include="src\signaling\quick_http.h" />
-    <ClCompile Include="src\signaling\quick_pair.cpp" />
-    <ClInclude Include="src\signaling\quick_pair.h" />
     <ClCompile Include="src\signaling\rendezvous.cpp" />
     <ClInclude Include="src\signaling\rendezvous.h" />
     <ClCompile Include="src\signaling\wan_code.cpp" />
     <ClInclude Include="src\signaling\wan_code.h" />
-    <ClInclude Include="src\signaling\wan_invite.h" />
     <ClInclude Include="src\signaling\wan_sdp.h" />
     <ClCompile Include="src\signaling\wan.cpp" />
     <ClCompile Include="src\ui\actions.cpp" />

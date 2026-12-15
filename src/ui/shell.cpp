@@ -138,7 +138,7 @@ bool copy_text(HWND h,std::wstring_view text) {
     auto* p=static_cast<wchar_t*>(GlobalLock(mem));
     if(!p) {GlobalFree(mem);return false;}
     std::copy(text.begin(),text.end(),p);p[text.size()]=0;GlobalUnlock(mem);
-    // An invitation is a bearer secret. Fail closed rather than adding it to
+    // Treat request codes and copied text as private. Fail closed rather than adding it to
     // Windows clipboard history or uploading it to the user's other devices.
     const UINT privacy=RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
     HGLOBAL marker=privacy?GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,sizeof(DWORD)):nullptr;
@@ -235,12 +235,17 @@ bool Shell::init(int show) {
         if(h) {
             SendMessageW(h,EM_SETLIMITTEXT,static_cast<WPARAM>(limit),0);
             SendMessageW(h,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(name));
-            SetWindowSubclass(h,edit,1,reinterpret_cast<DWORD_PTR>(this));
+            // The code fields rely on this hook to reject partial pastes and stale copies.
+            if(!SetWindowSubclass(h,edit,1,reinterpret_cast<DWORD_PTR>(this))) {
+                DestroyWindow(h);return HWND{};
+            }
         }
         return h;
     };
-    code_=add_edit(101,200,false,L"0000"); // never silently truncate a long paste to four digits
-    out_code_=add_edit(102,144,true,L"");
+    // Keep an extra position so a fifth digit can never turn into a valid prefix.
+    // The subclass validates whole pastes before the single-line edit can trim them.
+    code_=add_edit(101,5,false,L"0000");
+    out_code_=add_edit(102,4,true,L"");
     entry_=add_edit(104,512,false,L"");
     if(!code_ || !out_code_ || !entry_)return false;
     if(!hide_from_capture(true))return false;
@@ -309,16 +314,6 @@ void Shell::appearance() {
     if(menu_.open && menu_.hwnd) InvalidateRect(menu_.hwnd,nullptr,FALSE);
     repaint();
 }
-void Shell::sync_edit_font(HWND h) {
-    if(!h || !font_) return;
-    if(h!=code_ && h!=out_code_) return;
-    const bool compact=GetWindowTextLengthW(h)>8;
-    bool& flag=(h==code_)?code_compact_:out_compact_;
-    if(flag!=compact) {
-        flag=compact;
-        SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(compact?font_:(digits_font_?digits_font_:font_)),TRUE);
-    }
-}
 void Shell::edit_rect(HWND h,Rect r,bool show) {
     if(!h) return;
     if(!show) {
@@ -337,19 +332,15 @@ void Shell::edit_rect(HWND h,Rect r,bool show) {
             HFONT digit=CreateFontW(-ipx(27*s),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
             SendMessageW(entry_,WM_SETFONT,reinterpret_cast<WPARAM>(next),TRUE);
-            code_compact_=GetWindowTextLengthW(code_)>8;
-            out_compact_=GetWindowTextLengthW(out_code_)>8;
-            SendMessageW(code_,WM_SETFONT,reinterpret_cast<WPARAM>(code_compact_?next:(digit?digit:next)),TRUE);
-            SendMessageW(out_code_,WM_SETFONT,reinterpret_cast<WPARAM>(out_compact_?next:(digit?digit:next)),TRUE);
+            for(auto field:{code_,out_code_})
+                SendMessageW(field,WM_SETFONT,reinterpret_cast<WPARAM>(digit?digit:next),TRUE);
             if(digits_font_)DeleteObject(digits_font_);
             digits_font_=digit;
             if(font_) DeleteObject(font_);
             font_=next;font_px_=font_size;
         }
     }
-    sync_edit_font(h);
-    const bool compact=(h==entry_) || (h==code_ && code_compact_) || (h==out_code_ && out_compact_);
-    const auto line_h=compact?22.f:33.f;
+    const auto line_h=h==entry_?22.f:33.f;
     const int x=ipx((r.l+11)*s),y=ipx((r.t+(r.h()-line_h)*.5f)*s);
     const int width=ipx((r.w()-22)*s),height=ipx((line_h+1)*s);
     RECT old{};GetWindowRect(h,&old);MapWindowPoints(nullptr,main_.hwnd,reinterpret_cast<POINT*>(&old),2);
@@ -363,8 +354,8 @@ void Shell::update_edits() {
         return;
     }
     const bool home=page_==Page::Home && !live() && !pending() && dialog_==Dialog::None;
-    if(!home || (snap_.state!=State::Idle && snap_.state!=State::Error))edit_rect(code_,{},false);
-    if(!home || snap_.state!=State::Listening || snap_.code.empty() || snap_.remaining_seconds<=0)
+    if(!accepting_code())edit_rect(code_,{},false);
+    if(!home || !request_code_ready())
         edit_rect(out_code_,{},false);
 
     if(dialog_!=Dialog::Text && dialog_!=Dialog::Type && dialog_!=Dialog::Turn)edit_rect(entry_,{},false);
@@ -697,11 +688,11 @@ void Shell::tick() {
     if(verifying() && can_match()) {
         if(const auto* a=main_.find(Command::Match);a && !a->enabled)main_.invalidate();
     }
-    const auto visible_code=snap_.state==State::Listening && snap_.remaining_seconds>0
+    const auto visible_code=request_code_ready()
         ? std::wstring_view(snap_.code) : std::wstring_view{};
     if(visible_code!=code_echo_) {
         code_echo_.assign(visible_code);SetWindowTextW(out_code_,code_echo_.c_str());
-        sync_edit_font(out_code_);update_edits();
+        update_edits();
         main_.invalidate();
     }
     if(old.remaining_seconds!=snap_.remaining_seconds || old.comparison!=snap_.comparison || old.matched!=snap_.matched ||

@@ -44,7 +44,7 @@ void Shell::action(Canvas& c,Surface& s,Command id,Rect r,std::wstring_view labe
     const bool danger=v==Variant::Danger;
     const bool ghost=v==Variant::Ghost;
     const bool outline=v==Variant::Outline;
-    const bool nav_row=dropdown && (id==Command::Help || id==Command::Trouble || id==Command::History ||
+    const bool nav_row=dropdown && (id==Command::Help || id==Command::History ||
         (static_cast<int>(id)>=static_cast<int>(Command::Device0) &&
          static_cast<int>(id)<=static_cast<int>(Command::Device4)));
     Color bg=primary?t.brand:danger?t.danger_soft:(selected || (open && !outline))?t.soft:outline?t.card:t.surface;
@@ -169,7 +169,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
     const bool wait=snap_.state==State::Connecting || snap_.state==State::Waiting;
     const bool retry=show_connection_error();
     const bool blocked=internet_ && retry && snap_.direct_unavailable;
-    const bool usable=listen && snap_.remaining_seconds>0 && !snap_.code.empty();
+    const bool usable=request_code_ready();
     const float w=(r.w()-20)*.5f;
     const auto a=box(r.l,r.t,w,r.h()),b=box(a.r+20,r.t,w,r.h());
     card(c,a,t);card(c,b,t);
@@ -177,8 +177,7 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
     heading(c,l,Icon::Display,tr(L"画面を共有する",L"Share your screen"));
     action(c,s,Command::Monitor,box(l.l,l.t+59,l.w(),42),monitor_label(selected_),Icon::Display,
            Variant::Outline,!wait && !monitors_.empty(),{},true);
-    const float help_space=internet_ && !listen && !wait?36.f:0.f;
-    const Rect preview{l.l,l.t+113,l.r,l.b-105-help_space};
+    const Rect preview{l.l,l.t+113,l.r,l.b-105};
     c.fill(preview,preview_?0x081218:t.surface,11);
     if(preview_) {
         const auto& f=snap_.frame;
@@ -197,10 +196,10 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         else c.text(tr(L"まだ画面は送信されていません",L"No video is being sent."),box(preview.l,ty+3,preview.w(),34),
                     14,t.light,false,center);
     }
-    action(c,s,Command::Quality,box(l.l,l.b-96-help_space,l.w(),36),quality(),Icon::Settings,Variant::Ghost,!wait,{},true);
+    action(c,s,Command::Quality,box(l.l,l.b-96,l.w(),36),quality(),Icon::Settings,Variant::Ghost,!wait,{},true);
     if(listen) {
         action(c,s,Command::Stop,box(l.l,l.b-48,l.w(),48),
-               usable?(snap_.code.size()>4?tr(L"招待を取り消す",L"Cancel invite"):tr(L"コードを取り消す",L"Cancel code")):
+               usable?tr(L"リクエストコードを取り消す",L"Cancel request code"):
                       tr(L"最初の画面に戻る",L"Back to start"),
                usable?Icon::Stop:Icon::Back,usable?Variant::Danger:Variant::Outline);
     }else if(wait) {
@@ -209,37 +208,27 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         c.text(tr(L"番号の確認と共有側の許可が必要です",L"Verification and host approval required."),
                box(l.l+25,l.b-48,l.w()-25,48),13.5f,t.light);
     }else {
-        const bool invite=internet_ && !internet_code_available_;
-        action(c,s,invite?Command::ListenInternet:Command::Listen,box(l.l,l.b-48-help_space,l.w(),48),
-               invite?tr(L"招待テキストを作成",L"Create invite text"):tr(L"コード発行",L"Create code"),
-               Icon::Play,Variant::Primary,selected_!=0);
-        if(internet_)
-            action(c,s,Command::Trouble,box(l.l,l.b-32,l.w(),32),
-                   invite?tr(L"インターネット接続のしくみ",L"How internet connections work"):
-                          tr(L"コードでつながらないとき",L"Code not working?"),Icon::Info,
-                   blocked && last_host_?Variant::Selected:Variant::Ghost,true,{},true);
+        action(c,s,Command::Listen,box(l.l,l.b-48,l.w(),48),
+               tr(L"リクエストコードを生成",L"Generate request code"),
+               Icon::Shield,Variant::Primary,selected_!=0 && accepting_code());
     }
 
     if(listen) {
-        const bool full=snap_.code.empty()?quick_invite_:snap_.code.size()>4;
-        heading(c,z,Icon::Shield,usable?tr(L"相手の接続待ち",L"Waiting for a viewer"):
+        heading(c,z,Icon::Shield,usable?tr(L"リクエスト待ち",L"Waiting for a request"):
                                          tr(L"有効期限が切れました",L"Time expired"));
-        const auto title=full?tr(L"招待テキスト",L"Invite text"):
-            snap_.wan_ready?tr(L"4桁のコード · インターネット",L"4-digit code · Internet"):
-                            tr(L"4桁のコード · 同じネットワーク",L"4-digit code · Local network");
-        c.text(title,box(z.l,z.t+58,z.w()-70,25),14,t.fg,true);
+        c.text(tr(L"リクエストコード",L"Request code"),box(z.l,z.t+58,z.w()-74,25),14,t.fg,true);
         c.text(usable?countdown(snap_.remaining_seconds):L"00:00",box(z.r-72,z.t+58,72,25),
                15,snap_.remaining_seconds<=10?t.danger:t.accent,true,right,true);
         const auto out=box(z.l,z.t+91,z.w(),48);
         c.fill(out,t.surface,9);c.border(out,GetFocus()==out_code_?t.accent:t.line,9);
         if(usable)edit_rect(out_code_,out,true);
-        else c.text(tr(L"もう一度作成してください",L"Create a new code or invite text."),pad(out,12,0),14,t.light);
+        else c.text(tr(L"新しいコードを生成してください",L"Generate a new request code."),pad(out,12,0),14,t.light);
         action(c,s,Command::CopyCode,box(z.l,z.t+151,z.w(),46),
-               full?tr(L"招待テキストをコピー",L"Copy invite text"):tr(L"コードをコピー",L"Copy code"),
+               tr(L"リクエストコードをコピー",L"Copy request code"),
                Icon::Copy,Variant::Primary,usable);
         c.line({z.l,z.t+216},{z.r,z.t+216},t.line);
         if(!usable) {
-            c.text(tr(L"期限切れのものは再利用できません",L"Expired codes and invites cannot be reused."),
+            c.text(tr(L"期限切れのコードは使えません",L"Expired codes cannot be reused."),
                    box(z.l,z.t+230,z.w(),26),15,t.fg,true);
             c.text(tr(L"「最初の画面に戻る」を選んでやり直してください",L"Select Back to start and try again."),
                    box(z.l,z.t+262,z.w(),24),13,t.light);
@@ -247,11 +236,10 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         }
         c.text(tr(L"信頼できる相手にだけ渡してください",L"Share privately. One use only."),
                box(z.l,z.t+230,z.w(),26),15,t.fg,true);
-        c.text(full?tr(L"相手は「インターネット」で全文を貼り付けます",L"Choose Internet and paste all the invite text."):
-               snap_.wan_ready?tr(L"相手も「インターネット」で4桁を入力します",L"Choose Internet and enter all 4 digits."):
+        c.text(snap_.wan_ready?tr(L"相手も「インターネット」で4桁を入力します",L"Choose Internet and enter all 4 digits."):
                                tr(L"相手も「同じネットワーク」で4桁を入力します",L"Choose Local network and enter all 4 digits."),
                box(z.l,z.t+262,z.w(),24),13.f,t.light);
-        c.text(tr(L"1回限りです。次に確認番号を読み合わせます",L"Next, compare every group of the check code."),
+        c.text(tr(L"1回限りです。次に確認番号を読み合わせます",L"Next, compare the entire check code."),
                box(z.l,z.t+288,z.w(),24),13.f,t.light);
         if(!hot_ || !session_watch_)c.text(tr(L"保護機能が使えないため遠隔操作は無効です",
             L"Remote input disabled: safeguard unavailable."),box(z.l,z.b-31,z.w(),28),13,t.danger);
@@ -266,21 +254,18 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
             detail=tr(L"共有側が画面と許可する操作を選んでいます",L"The host chooses a display and permissions.");
         }else switch(snap_.phase) {
         case ConnectPhase::Signaling:
-            title=snap_.host?(quick_invite_?tr(L"招待テキストを作成中",L"Creating invite text"):
-                                            tr(L"コードを発行中",L"Creating a code")):
+            title=snap_.host?tr(L"リクエストコードを生成中",L"Generating request code"):
                              tr(L"相手を検索中",L"Finding the host");
-            detail=!internet_?tr(L"同じネットワーク内で接続を準備しています",L"Setting up a local network connection."):
-                quick_invite_?tr(L"Cloudflare の一時接続を確認しています",L"Checking the temporary Cloudflare tunnel."):
-                              tr(L"接続先の情報を交換中です。ログインは不要です",L"Exchanging connection details. No sign-in.");
+            detail=internet_?tr(L"接続先の情報を交換中です。ログインは不要です",L"Exchanging connection details. No sign-in."):
+                             tr(L"同じネットワーク内で接続を準備しています",L"Setting up a local network connection.");
             break;
         case ConnectPhase::Direct:
             title=tr(L"直接接続を試行中",L"Trying direct P2P");
-            detail=quick_invite_?tr(L"直接つながらない場合は暗号化中継を試します",L"If P2P fails, an encrypted relay may be tried."):
-                                 tr(L"相手の端末と直接通信できるか確認しています",L"Checking the direct link between both PCs.");
+            detail=tr(L"相手の端末と直接通信できるか確認しています",L"Checking the direct link between both PCs.");
             break;
         case ConnectPhase::Relay:
             title=tr(L"暗号化中継を試行中",L"Trying encrypted relay");
-            detail=tr(L"TCPで接続できるか確認しています",L"Checking if a TCP relay is available.");
+            detail=tr(L"中継経路を確認しています",L"Checking the relay route.");
             break;
         case ConnectPhase::Authenticating:
             title=tr(L"接続を検証中",L"Securing the connection");
@@ -305,48 +290,47 @@ void Shell::home(Canvas& c,Surface& s,Rect r) {
         return;
     }
     heading(c,z,Icon::Join,tr(L"相手の画面を見る",L"View a screen"));
-    const bool full_input=code_input().starts_with(L"SSP4 ");
-    c.text(internet_?(internet_code_available_?tr(L"4桁を入力、または招待テキストを貼り付け",L"Enter 4 digits or paste invite text"):
-                        tr(L"招待テキストを貼り付け",L"Paste invite text"))
-                    :tr(L"相手から受け取った4桁のコードを入力",L"Enter the 4-digit code from the host"),
-           box(z.l,z.t+58,z.w(),25),14,t.fg,true);
+    const bool available=code_mode_available();
+    const auto code=input_text(code_);
+    const bool valid=valid_request_code(code);
+    const bool invalid=!valid && (code.size()>=4 || code.find_first_not_of(L"0123456789")!=code.npos);
+    c.text(tr(L"リクエストコードを入力",L"Enter request code"),
+           box(z.l,z.t+58,z.w()-106,25),14,t.fg,true);
+    c.text(tr(L"半角数字4桁",L"4 digits (0–9)"),box(z.r-102,z.t+58,102,25),13,
+           invalid?t.danger:t.light,false,right);
     const auto field=box(z.l,z.t+91,z.w(),48);
-    c.fill(field,t.surface,9);c.border(field,GetFocus()==code_?t.accent:t.line,9,GetFocus()==code_?1.5f:1);
-    edit_rect(code_,field,true);
+    c.fill(field,t.surface,9);
+    c.border(field,invalid?t.danger:GetFocus()==code_?t.accent:t.line,9,GetFocus()==code_?1.5f:1);
+    if(available)edit_rect(code_,field,accepting_code());
+    else {
+        edit_rect(code_,{},false);
+        c.text(tr(L"インターネット接続は利用できません",L"Internet mode is unavailable."),
+               pad(field,10,0),14,t.light,false,center);
+    }
     action(c,s,Command::Join,box(z.l,z.t+151,z.w(),46),
-           tr(L"接続",L"Connect"),Icon::Join,blocked && !last_host_?Variant::Primary:Variant::Outline);
+           tr(L"リクエストを送信",L"Send request"),Icon::Join,valid?Variant::Primary:Variant::Outline,accepting_code());
     const float tip_y=z.t+207+(z.h()-372)*.35f;
     c.fill(box(z.l,tip_y,z.w(),82),t.soft,10);
-    if(internet_) {
-        std::wstring_view title,description,note;
-        if(full_input || !internet_code_available_) {
-            title=tr(L"招待テキストで接続します",L"Connect using invite text");
-            description=tr(L"直接つながらないときは暗号化中継を試します",L"If direct connection fails, try an encrypted relay.");
-            note=tr(L"Cloudflareの一時接続を使う試験機能です",L"This uses a temporary Cloudflare tunnel (beta).");
-        }else if(blocked) {
-            title=last_host_?tr(L"「コードでつながらないとき」を選択",L"Select “Code not working?”"):
-                             tr(L"相手に招待テキストを頼んでください",L"Ask the host for invite text.");
-            description=last_host_?tr(L"招待テキストを作成し、相手にだけ送ります",L"Create invite text and send it privately."):
-                                   tr(L"届いた全文を上の欄に貼り付けて接続します",L"Paste all the text above, then select Connect.");
-            note=tr(L"直接つながらない場合は暗号化中継を試します",L"If direct connection fails, try an encrypted relay.");
-        }else {
-            title=!retry?tr(L"コードは1回限りです",L"Each code works only once"):
-                last_host_?tr(L"「コード発行」で新しいコードを作成",L"Select “Create code” to try again."):
-                           tr(L"新しいコードを受け取ってください",L"Ask the host for a new code.");
-            description=tr(L"両方のPCで「インターネット」を選びます",L"Choose Internet on both PCs.");
-            note=tr(L"接続後、確認番号をすべて読み合わせます",L"Next, compare every group of the check code.");
-        }
-        c.text(title,box(z.l+12,tip_y+6,z.w()-24,23),14,t.accent,true);
-        c.text(description,box(z.l+12,tip_y+29,z.w()-24,22),12.5f,t.fg);
-        c.text(note,box(z.l+12,tip_y+51,z.w()-24,22),12.5f,t.fg);
+    std::wstring_view title,description,note;
+    if(!available) {
+        title=tr(L"インターネット接続は未設定です",L"Internet mode is not configured");
+        description=tr(L"同じWi-Fiや有線LANにいる相手なら",L"If both PCs are on the same Wi-Fi or LAN,");
+        note=tr(L"「同じネットワーク」を選んでください",L"choose Local network on both PCs.");
+    }else if(blocked) {
+        title=tr(L"直接接続できませんでした",L"Direct connection failed");
+        description=tr(L"回線によってはUDP通信が制限されています",L"Your network may restrict UDP traffic.");
+        note=tr(L"別の回線で新しいコードをお試しください",L"Try a new code on a different network.");
     }else {
-        c.text(full_input?tr(L"招待テキストはインターネット用です",L"Invite text requires Internet mode."):
-                          tr(L"両方のPCで「同じネットワーク」を選択",L"Choose Local network on both PCs."),
-               box(z.l+12,tip_y+12,z.w()-24,26),14,t.accent,true);
-        c.text(full_input?tr(L"上の「インターネット」に切り替えてください",L"Select Internet above. Your text will stay."):
-                          tr(L"同じWi-Fiや有線LANの中で直接つながります",L"Connect directly on the same Wi-Fi or wired LAN."),
-               box(z.l+12,tip_y+40,z.w()-24,26),12.5f,t.fg);
+        title=!retry?tr(L"コードは1回限りです",L"Each code works only once"):
+            last_host_?tr(L"新しいコードを生成してください",L"Generate a new request code"):
+                       tr(L"相手から新しいコードを受け取ります",L"Ask the host for a new request code");
+        description=internet_?tr(L"両方のPCで「インターネット」を選びます",L"Choose Internet on both PCs."):
+                              tr(L"両方のPCで「同じネットワーク」を選びます",L"Choose Local network on both PCs.");
+        note=tr(L"送信後、確認番号をすべて読み合わせます",L"After sending, compare the entire check code.");
     }
+    c.text(title,box(z.l+12,tip_y+6,z.w()-24,23),14,t.accent,true);
+    c.text(description,box(z.l+12,tip_y+29,z.w()-24,22),12.5f,t.fg);
+    c.text(note,box(z.l+12,tip_y+51,z.w()-24,22),12.5f,t.fg);
     const float half=(z.w()-8)*.5f;
     action(c,s,Command::Help,box(z.l,z.b-75,half,42),tr(L"接続方法",L"Setup guide"),
            Icon::Network,Variant::Ghost,true,{},true);
@@ -394,14 +378,14 @@ void Shell::settings(Canvas& c,Surface& s,Rect r) {
     c.icon(Icon::Network,box(z.l,z.t+176,24,24),t.accent);
     c.text(tr(L"ログイン不要の接続",L"No account required"),
            box(z.l+34,z.t+172,z.w()-36,32),17,t.fg,true);
-    c.text(tr(L"4桁で直接接続。招待テキストなら中継も可能。",L"4 digits for P2P. Invite text can use a relay."),
+    c.text(tr(L"接続には4桁のリクエストコードを使います。",L"Use a 4-digit request code to connect."),
            box(z.l,z.t+214,z.w(),26),13.5f,t.light);
     c.text(tr(L"毎回、確認番号の照合と共有側の許可が必要です。",L"Both peers verify. The host approves sharing."),
            box(z.l,z.t+242,z.w(),26),13.5f,t.light);
     const bool has_turn=!config_.turn_url.empty();
     c.text(has_turn
                ? tr(L"任意の TURN 設定あり（接続は未確認）",L"TURN configured · not tested")
-               : tr(L"招待テキストにTURNの設定は不要です",L"Invite text needs no TURN setup."),
+               : tr(L"標準の接続では中継サーバーを使いません",L"Standard connections do not use a relay."),
            box(z.l,z.t+270,z.w(),26),13.f,has_turn?t.accent:t.light,has_turn);
     const float btn_w=(z.w()-10)*.5f;
     action(c,s,Command::Help,box(z.l,z.b-44,btn_w,42),tr(L"接続方法",L"Setup guide"),Icon::Info,Variant::Outline);
@@ -411,10 +395,8 @@ void Shell::settings(Canvas& c,Surface& s,Rect r) {
 void Shell::devices(Canvas& c,Surface& s,Rect r) {
     const auto& t=theme_;
     card(c,r,t);r=pad(r,28,24);
-    if(page_==Page::Help || page_==Page::Trouble) {
-        const bool trouble=page_==Page::Trouble;
-        heading(c,r,Icon::Network,trouble?tr(L"コードでつながらないとき",L"Code not working?"):
-                                            tr(L"画面共有の手順",L"How to share a screen"));
+    if(page_==Page::Help) {
+        heading(c,r,Icon::Network,tr(L"画面共有の手順",L"How to share a screen"));
         const auto row=[&](float y,int n,std::wstring_view title,std::wstring_view body){
             auto top=r.t+y;
             c.fill(box(r.l,top+5,32,32),t.soft,10);
@@ -422,44 +404,27 @@ void Shell::devices(Canvas& c,Surface& s,Rect r) {
             c.text(title,box(r.l+47,top,r.w()-50,25),16,t.fg,true);
             c.text(body,box(r.l+47,top+25,r.w()-50,22),13.5f,t.light);
         };
-        if(trouble) {
-            row(60,1,tr(L"共有する人が招待テキストを作成",L"The host creates invite text"),
-                tr(L"下のボタンでCloudflareの一時接続を開きます。作成した全文をコピーし、相手にだけ送ります。",
-                   L"The button below opens a temporary Cloudflare tunnel. Copy all the invite text and send it privately."));
-            row(127,2,tr(L"見る人は「インターネット」で接続",L"The viewer connects in Internet mode"),
-                tr(L"最初の画面で、4桁のコードと同じ欄に届いた全文を貼り付けて「接続」を選びます。",
-                   L"On the home screen, paste all the invite text in the code field and select Connect."));
-            row(194,3,tr(L"直接接続を優先し、必要なときだけ暗号化中継を試します",L"Direct connection first, encrypted relay only if needed"),
-                tr(L"試験機能です。確認番号の読み合わせと、共有する人の許可が毎回必要です。",
-                   L"This is a beta feature. Both people must compare the check code, and the host must approve sharing."));
-            c.text(tr(L"必要な外向き通信：両方で443、共有する人は7844（TCPまたはUDP）も必要です。",
-                      L"Outbound ports: 443 on both PCs, plus 7844 (TCP or UDP) on the host."),
-                   box(r.l,r.t+261,r.w(),25),13,t.light);
-            action(c,s,Command::ListenInternet,box(r.r-248,r.b-48,248,48),
-                   tr(L"招待テキストを作成",L"Create invite text"),Icon::Network,Variant::Primary,
-                   internet_ && selected_!=0);
-            return;
-        }
         row(61,1,tr(L"両方のPCで接続方法をそろえる",L"Choose the same connection mode on both PCs"),
             tr(L"離れた場所なら「インターネット」、同じWi-Fiや有線LANなら「同じネットワーク」を選びます。",
                L"Choose Internet to connect remotely, or Local network if both PCs are on the same Wi-Fi or LAN."));
-        row(128,2,tr(L"共有する人は「コード発行」、見る人は4桁を入力して「接続」",L"The host selects Create code. The viewer enters 4 digits and selects Connect"),
-            tr(L"共有する画面を選び、コードを相手にだけ伝えます。使用後や時間切れの場合は再発行してください。",
-               L"Choose a display and share the code privately. Create a new code after use or expiry."));
+        row(128,2,tr(L"共有する人は「リクエストコードを生成」、見る人は「リクエストを送信」",
+                     L"The host selects Generate request code. The viewer selects Send request"),
+            tr(L"共有する画面を選び、4桁を相手にだけ伝えます。見る人はその4桁を入力してから送信します。",
+               L"Choose a display and share the code privately. The viewer enters all 4 digits before sending."));
         row(195,3,tr(L"双方で確認番号をすべて読み合わせる",L"Compare every group of the check code"),
             tr(L"通話や対面で全組が同じなら双方で「一致を確認」。1文字でも違う、または不明なら中止します。",
                L"Compare over a trusted call or in person. Both confirm only an exact match. If unsure, cancel."));
         row(262,4,tr(L"共有する人が「許可して共有を開始」を選ぶ",L"The host selects Approve and share"),
             tr(L"共有する画面を確認し、書き込みや遠隔操作など、必要な操作だけを許可します。",
                L"Check the selected display. Only grant permissions that are needed, such as drawing or remote control."));
-        c.text(tr(L"インターネットで接続できない場合は、最初の画面で「コードでつながらないとき」を選びます。",
-                  L"If Internet mode fails, select “Code not working?” on the home screen."),
+        c.text(tr(L"使用済み・期限切れのコードは使えません。共有する人が新しいコードを生成してください。",
+                  L"After a code is used or expires, the host needs to generate a new one."),
                box(r.l,r.b-29,r.w(),24),13.5f,t.accent,true);
         return;
     }
     heading(c,r,Icon::History,tr(L"接続履歴",L"History"));
-    c.text(tr(L"アプリ終了時に消去されます。再接続には新しいコードか招待テキストが必要です。",
-              L"History clears on exit. You need a fresh code or invite to reconnect."),box(r.l,r.t+51,r.w(),28),14,t.light);
+    c.text(tr(L"アプリ終了時に消去されます。再接続には新しいリクエストコードが必要です。",
+              L"History clears on exit. You need a new request code to reconnect."),box(r.l,r.t+51,r.w(),28),14,t.light);
     if(history_.empty()){
         const auto y=(r.t+r.b)*.5f;
         c.icon(Icon::History,box((r.l+r.r)*.5f-23,y-25,46,46),t.light);
@@ -469,7 +434,7 @@ void Shell::devices(Canvas& c,Surface& s,Rect r) {
     for(size_t i=0;i<5&&i<history_.size();++i){
         const auto id=static_cast<Command>(static_cast<int>(Command::Device0)+static_cast<int>(i));
         action(c,s,id,box(r.l,r.t+95+static_cast<float>(i)*53,r.w(),44),short_peer(history_[i]),
-               Icon::Display,Variant::Outline,true,tr(L"新しい接続コードを入力",L"Enter a fresh code"),true);
+               Icon::Display,Variant::Outline,true,tr(L"新しいリクエストコードを入力",L"Enter a new request code"),true);
     }
 }
 void Shell::pairing(Canvas& c,Surface& s,Rect r) {
@@ -503,7 +468,7 @@ void Shell::pairing(Canvas& c,Surface& s,Rect r) {
         c.text(std::wstring_view(snap_.comparison).substr(5*i,4),g,32,t.accent,true,center,true);
     }
     if(!valid)c.icon(Icon::Info,box(x-21,y+35,42,42),t.danger);
-    const auto hint=!valid?tr(L"中止して、新しいコードか招待テキストでやり直してください。",L"Cancel and start again with a fresh invitation."):
+    const auto hint=!valid?tr(L"中止し、新しいリクエストコードでやり直してください。",L"Cancel and start again with a new request code."):
         sent?tr(L"相手の確認を待っています。まだ共有は始まっていません。",L"Waiting for the other person. No screen sharing yet."):
              tr(L"1文字でも違う、または相手を確認できないときは「中止」を選んでください。",
                 L"Cancel if any character differs or you cannot verify the other person.");
@@ -750,7 +715,7 @@ void Shell::statistics(Canvas& c,Surface& s) {
         c.text(value,box(r.l+157,y,r.w()-157,gap),13.f,t.fg,true,right);
         y+=gap;
     };
-    // Display the measured route, never the home tab or the kind of invitation.
+    // Display the measured route, not the home tab.
     c.text(tr(L"接続経路",L"Route"),box(r.l,y,82,gap),12.5f,t.light);
     c.text(route_label(z.route),box(r.l+84,y,r.w()-84,gap),13,t.accent,true,right);
     y+=gap;

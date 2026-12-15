@@ -4,7 +4,6 @@ param(
     [Parameter(Mandatory)][string]$PortableZip,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedZipSha256,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedExeSha256,
-    [switch]$CheckQuickTunnel,
     [Parameter(Mandatory)][string]$Report,
     [ValidateRange(10,300)][int]$TimeoutSeconds=100,
     [switch]$AuditOnly,
@@ -28,7 +27,6 @@ if ((Test-Path -LiteralPath $reportPath) -or !(Test-Path -LiteralPath $folder -P
 }
 function Get-PayloadManifest([string]$Path) {
     $required=@('SherScreenPro.exe','datachannel.dll','libcrypto-3-x64.dll','libssl-3-x64.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')
-    if ($CheckQuickTunnel) { $required+= 'cloudflared.exe' }
     $hashes=@{}
     $archive=[IO.Compression.ZipFile]::OpenRead($Path)
     try {
@@ -39,7 +37,7 @@ function Get-PayloadManifest([string]$Path) {
             # Versioned notices, e.g. VIDEO-0.6.4.md, are valid. No directories,
             # duplicate names, links, device names or additional executables.
             $notice=$name -cmatch '\A[A-Za-z0-9_-]+(?:\.[0-9]+)*\.(?:txt|md)\z'
-            $maxBytes=if ($name -ceq 'cloudflared.exe') { 60MB } elseif ($notice) { 2MB } else { 12MB }
+            $maxBytes=if ($notice) { 2MB } else { 12MB }
             $total+=$entry.Length
             if (($name -cnotin $required -and !$notice) -or $name -match '^(?:NUL|AUX|CON|PRN|COM[0-9]|LPT[0-9])\.' -or
                 $hashes.ContainsKey($name) -or $entry.Length -le 0 -or $entry.Length -gt $maxBytes -or
@@ -52,9 +50,6 @@ function Get-PayloadManifest([string]$Path) {
         }
         foreach ($name in $required) {
             if (!$hashes.ContainsKey($name)) { throw "Portable archive is missing $name." }
-        }
-        if ($CheckQuickTunnel -and $hashes['cloudflared.exe'] -cne 'D0E5EA55D46D0D28E5B55029F5A960B08751594634EB75E43652AEEB0082BCBA') {
-            throw 'Cloudflare helper digest mismatch.'
         }
         if ($hashes['SherScreenPro.exe'] -ine $ExpectedExeSha256) { throw 'Packaged executable hash mismatch.' }
     } finally { $archive.Dispose() }

@@ -13,13 +13,13 @@ namespace sher::ui {
 
 enum class Command {
     None, Home, Settings, Theme, Language, Turn, ChooseInternet, ChooseLan, Match,
-    Listen, Trouble, ListenInternet, Join, CopyCode, Stop, Monitor, Preview, Quality, Size, Rate, Mode,
+    Listen, Join, CopyCode, Stop, Monitor, Preview, Quality, Size, Rate, Mode,
     Help, History, Device0, Device1, Device2, Device3, Device4,
     Approve, Deny, PermitInk, PermitMouse, PermitKeys, PermitClip, Apply, Revoke,
     View, Tool, Draw, Style, Undo, Redo, Clear, Control, Clip, Stats, Full, Collapse,
     Confirm, Cancel, Type, Dismiss, AcceptClip, CaptureVisibility
 };
-enum class Page { Home, Settings, Help, History, Trouble };
+enum class Page { Home, Settings, Help, History };
 enum class Mode { View, Draw, Control };
 enum class Dialog { None, Text, Type, Turn, Switch, Quality, Clear, SendClip, ReceiveClip, Control, ControlHelp };
 enum class Variant { Normal, Primary, Danger, Soft, Ghost, Outline, Selected, Active };
@@ -71,6 +71,9 @@ struct Tool {
     InkEvent style() const;
 };
 
+bool copy_text(HWND h,std::wstring_view text);
+std::wstring paste_text(HWND h);
+
 class Shell {
     friend struct NativeUiTests;
     using Clock=std::chrono::steady_clock;
@@ -81,7 +84,11 @@ class Shell {
     HWND overlay_{},code_{},entry_{},out_code_{};
     HFONT font_{},digits_font_{};
     int font_px_{};
-    bool code_compact_{},out_compact_{};
+    // The private-desktop fixture substitutes memory for the system clipboard.
+    struct CodeClipboard {
+        decltype(&paste_text) read{paste_text};
+        decltype(&copy_text) write{copy_text};
+    } code_clipboard_;
     HBRUSH edit_brush_{};
     Graphics graphics_;
     Layer layer_;
@@ -99,7 +106,7 @@ class Shell {
          fullscreen_{}, draining_{}, collapsed_{}, stats_{}, switching_{}, in_tick_{},
          ime_{}, composing_{}, approval_sent_{}, internet_{true};
     bool internet_code_available_{};
-    bool quick_invite_{}, last_host_{}, last_internet_{true}; // Intent only. Never retain a used invite.
+    bool last_host_{}, last_internet_{true}; // Keep intent only, never a used code.
     int hud_errors_{};
     WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};
     DWORD old_style_{};
@@ -134,7 +141,6 @@ class Shell {
     void dispose();
     void appearance();
     void update_edits();
-    void sync_edit_font(HWND h);
     void edit_rect(HWND,Rect,bool show);
     void tick();
     void transition(const Snapshot& old);
@@ -150,7 +156,16 @@ class Shell {
              snap_.session==capture_session_ && snap_.monitor==capture_monitor_));
     }
     void repaint();
-    bool current_invitation() const;
+    bool request_code_ready() const noexcept;
+    bool current_request_code() const;
+    bool code_mode_available() const noexcept {return !internet_ || internet_code_available_;}
+    bool accepting_code() const noexcept {
+        return (snap_.state==State::Idle || snap_.state==State::Error) && page_==Page::Home &&
+               dialog_==Dialog::None && !draining_ && capture_scope_ok() && code_mode_available();
+    }
+    void paste_request_code();
+    void invalid_request_code();
+    static bool valid_request_code(std::wstring_view code) noexcept;
     size_t comparison_groups() const noexcept;
     bool can_match() const;
     bool show_connection_error() const noexcept {
@@ -184,7 +199,6 @@ class Shell {
     std::wstring quality(const Quality& q) const;
     std::wstring video_mode(VideoMode mode) const;
     std::wstring tool_name(InkTool type) const;
-    std::wstring code_input() const;
     bool verifying() const noexcept {return snap_.state==State::Verifying;}
     bool live() const noexcept {return snap_.state==State::Sharing || snap_.state==State::Viewing;}
     bool viewer() const noexcept {return snap_.state==State::Viewing;}
@@ -245,6 +259,4 @@ inline int ipx(float f) noexcept {return static_cast<int>(std::lround(f));}
 inline std::wstring str(std::wstring_view v) {return std::wstring(v);}
 std::wstring input_text(HWND h);
 std::wstring short_peer(std::wstring_view s);
-bool copy_text(HWND h,std::wstring_view text);
-std::wstring paste_text(HWND h);
 }  // namespace sher::ui

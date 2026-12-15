@@ -4,7 +4,6 @@
 #include <array>
 #include <charconv>
 #include <string_view>
-#include <optional>
 namespace sher::net::lan {
 using Ticket=std::array<uint8_t,16>;
 constexpr uint16_t discoveryPort=49647;
@@ -26,24 +25,6 @@ inline std::wstring locator(){
         if(previous==num||!last.compare_exchange_strong(previous,num))continue;
         auto s=std::to_wstring(num);s.insert(0,4-s.size(),L'0');return s;
     }
-}
-inline bool tail_ip(uint32_t ip){return (ip&0xffc00000u)==0x64400000u;}
-struct TailInvite {uint32_t address{};std::wstring pin;};
-inline std::optional<TailInvite> tail_invite(std::wstring_view s){
-    const auto space=s.find(L' ');
-    if(space==s.npos||space>15||!digits(s.substr(space+1)))return {};
-    auto address=s.substr(0,space);uint32_t ip{};
-    for(unsigned i=0;i<4;++i){
-        const auto dot=address.find(L'.');
-        if((i<3)!=(dot!=address.npos))return {};
-        const auto part=address.substr(0,dot);
-        if(part.empty()||part.size()>3||(part.size()>1&&part.front()==L'0'))return {};
-        uint32_t n{};for(auto c:part){if(c<L'0'||c>L'9')return {};n=n*10+uint32_t(c-L'0');}
-        if(n>255)return {};ip=(ip<<8)|n;
-        if(i<3)address.remove_prefix(dot+1);
-    }
-    if(!tail_ip(ip))return {};
-    return TailInvite{ip,std::wstring(s.substr(space+1))};
 }
 inline bool private_ip(uint32_t ip){
     return (ip>>24)==10||(ip>>20)==0xac1||(ip>>16)==0xc0a8||(ip>>16)==0xa9fe;

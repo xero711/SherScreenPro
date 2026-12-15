@@ -1,10 +1,7 @@
 #include "signaling/rendezvous.h"
-#include "signaling/quick_pair.h"
 #include "signaling/broker.h"
-#include "signaling/lan.h"
 #include "signaling/pairing.h"
 #include "signaling/wan_code.h"
-#include "signaling/wan_invite.h"
 #include "signaling/wan_sdp.h"
 #include <atomic>
 #include <future>
@@ -20,15 +17,16 @@ using wan_code::Result;
 
 std::wstring wide_ascii(std::string_view s) { return {s.begin(), s.end()}; }
 std::string narrow_ascii(std::wstring_view s) {
-    std::string out;out.reserve(s.size());
-    for(auto c:s){demand(c>=L'0'&&c<=L'9',"invalid invitation");out.push_back(static_cast<char>(c));}
+    demand(valid_connect_code(s), "invalid request code");
+    std::string out;out.reserve(4);
+    for (wchar_t ch : s) out.push_back(static_cast<char>(ch));
     return out;
 }
 void phase(const Progress& progress,Phase value) { if(progress)progress(value); }
 Connection selected(std::unique_ptr<Peer> peer,bool host,const pairing::Proof& proof,std::stop_token stop,
-                    const Match& match,const Progress& progress,bool alreadySelected=false) {
+                    const Match& match,const Progress& progress) {
     phase(progress,Phase::Authenticating);
-    pairing::confirm(*peer,host,proof,stop,match,alreadySelected);
+    pairing::confirm(*peer,host,proof,stop,match);
     auto label=peer->route();
     return {std::move(peer),std::move(label)};
 }
@@ -37,8 +35,8 @@ void check_wan_result(Result res, bool join_step) {
     if (res == Result::ok) return;
     if (res == Result::cancelled) throw std::runtime_error("cancelled");
     if (res == Result::rate_limited) throw std::runtime_error("rate limited");
-    if (res == Result::not_found) throw std::runtime_error(join_step ? "code not found" : "invitation expired");
-    if (res == Result::expired) throw std::runtime_error(join_step ? "code not found" : "invitation expired");
+    if (res == Result::not_found) throw std::runtime_error(join_step ? "code not found" : "request code expired");
+    if (res == Result::expired) throw std::runtime_error(join_step ? "code not found" : "request code expired");
     throw std::runtime_error("Rendezvous unavailable");
 }
 
@@ -65,7 +63,7 @@ std::string_view extract_sdp_ipv4(std::string_view sdp) noexcept {
 
 Connection host_broker_v5(std::stop_token stop,const UnifiedReady& ready,const Match& match,const Progress& progress) {
     demand(broker::status() == broker::Status::Active, "broker disabled");
-    auto peer = std::make_unique<Peer>("", true, false);
+    auto peer = std::make_unique<Peer>("", Peer::Route::Broker);
     const auto offer = wan::broker_sanitize(peer->local(true, stop), true, false);
     demand(!offer.empty(), "ICE public route unavailable");
 
@@ -73,6 +71,7 @@ Connection host_broker_v5(std::stop_token stop,const UnifiedReady& ready,const M
     const auto pin = room.create(offer, stop);
     if (stop.stop_requested()) throw std::runtime_error("cancelled");
     const std::wstring sharedCode = wide_ascii(pin);
+    demand(valid_connect_code(sharedCode), "invalid request code");
     const unsigned ttl = room.remaining_ms();
     demand(ttl > 0, "broker expired");
 
@@ -167,16 +166,13 @@ Connection host_broker_v5(std::stop_token stop,const UnifiedReady& ready,const M
 
 Connection guest_broker_v5(const std::wstring& code,std::stop_token stop,const Match& match,const Progress& progress) {
     demand(broker::status() == broker::Status::Active, "broker disabled");
-    demand(lan::digits(code), "invalid invitation");
-    std::string pin;
-    pin.reserve(4);
-    for (wchar_t ch : code) pin.push_back(static_cast<char>(ch));
+    const auto pin = narrow_ascii(code);
 
     broker::Room room;
     const auto offer = room.claim(pin, stop);
     if (stop.stop_requested()) throw std::runtime_error("cancelled");
 
-    auto peer = std::make_unique<Peer>("", true, false);
+    auto peer = std::make_unique<Peer>("", Peer::Route::Broker);
     peer->remote_wan(true, offer);
     const auto answer = wan::broker_sanitize(peer->local(false, stop), false, false);
     demand(!answer.empty(), "ICE public route unavailable");
@@ -192,7 +188,7 @@ Connection guest_broker_v5(const std::wstring& code,std::stop_token stop,const M
         try {
             auto local = introduce(false,code,stop,{},[&](const auto& shown,const auto& label){
                 comparing=true;return match(shown,label);
-            },false,false);
+            },false);
             // The host selects one winner and closes the WAN room. Do not
             // release or delay a successful LAN connection on a guest DELETE.
             room.accepted_locally();
@@ -219,7 +215,7 @@ Connection dial_wan_code(const wan_code::Origin& origin,const std::wstring& code
     } scrub{joined.guest_token};
 
     demand(wan::internet_description(joined.offer, true, false, true), "invalid Internet ICE route");
-    auto peer = std::make_unique<Peer>("", true, false);
+    auto peer = std::make_unique<Peer>("", Peer::Route::CustomBroker);
     peer->remote_wan(true, joined.offer);
     const auto answer = wan::internet_sanitize(peer->local(false, stop), false, false, peer->has_relay());
     demand(!answer.empty(), "ICE public route unavailable");
@@ -232,7 +228,7 @@ Connection dial_wan_code(const wan_code::Origin& origin,const std::wstring& code
 
 Connection host_custom_wan_code(const wan_code::Origin& origin,std::stop_token stop,const UnifiedReady& ready,
                                 const Match& match,const Progress& progress) {
-    auto wanPeer = std::make_unique<Peer>("", true, false);
+    auto wanPeer = std::make_unique<Peer>("", Peer::Route::CustomBroker);
     const auto offer = wan::internet_sanitize(wanPeer->local(true, stop), true, false, wanPeer->has_relay());
     demand(!offer.empty(), "ICE public route unavailable");
     wan_code::Created created;
@@ -241,6 +237,7 @@ Connection host_custom_wan_code(const wan_code::Origin& origin,std::stop_token s
 
     RoomCloser closer{origin, std::move(created.host_token), true};
     const std::wstring sharedCode = created.code;
+    demand(valid_connect_code(sharedCode), "invalid request code");
     // Count creation, listener setup and UI work against the same budget.
     const auto end = started + created.ttl_ms;
     const auto remaining = [end]() -> unsigned {
@@ -248,7 +245,7 @@ Connection host_custom_wan_code(const wan_code::Origin& origin,std::stop_token s
         return now < end ? static_cast<unsigned>(end - now) : 0u;
     };
     const auto ttlMs = remaining();
-    demand(ttlMs > 0, "invitation expired");
+    demand(ttlMs > 0, "request code expired");
 
     std::atomic<int> winner{0};
     std::stop_source lanStop, wanStop;
@@ -294,7 +291,7 @@ Connection host_custom_wan_code(const wan_code::Origin& origin,std::stop_token s
         throw std::runtime_error("cancelled");
     }
     const auto displayTtl = remaining();
-    demand(displayTtl > 0, "invitation expired");
+    demand(displayTtl > 0, "request code expired");
     ready({sharedCode, displayTtl, true});
 
     std::string answer;
@@ -332,21 +329,16 @@ Connection host_custom_wan_code(const wan_code::Origin& origin,std::stop_token s
     }
     if (stop.stop_requested()) throw std::runtime_error("cancelled");
     check_wan_result(pollRes, false);
-    throw std::runtime_error("invitation expired");
+    throw std::runtime_error("request code expired");
 }
 
 Connection host_unified(std::stop_token stop,const UnifiedReady& ready,const Match& match,const Progress& progress,
-                        bool loopbackOnly,bool internet,bool quickTunnel) {
+                        bool loopbackOnly,bool internet) {
     if (loopbackOnly || !internet) {
         // Explicit LAN mode (or self-test fixture): pure local LAN discovery, never hits WAN.
         return introduce(true, {}, stop,
             [&](std::wstring code) { ready({std::move(code), 120000u, false}); },
-            match,loopbackOnly,false);
-    }
-
-    // Explicit invite via bundled cloudflared.exe + E2E JWE: direct UDP first, TCP relay fallback.
-    if (quickTunnel) {
-        return host_quick_internet(stop,ready,match,progress);
+            match,loopbackOnly);
     }
 
     // Custom 4-digit Cloudflare Worker URL (supports IPv6 + TURN with 4-digit code if configured).
@@ -360,21 +352,14 @@ Connection host_unified(std::stop_token stop,const UnifiedReady& ready,const Mat
         return host_broker_v5(stop,ready,match,progress);
     }
 
-    // Creating an external tunnel is a separate, explicit mode only.
     throw std::runtime_error("broker disabled");
 }
 
 Connection guest_unified(const std::wstring& code,std::stop_token stop,const Match& match,const Progress& progress,
                          bool loopbackOnly,bool internet) {
-    if (!loopbackOnly && wan::invitation(code).has_value()) {
-        return guest_quick_internet(code,stop,match,progress);
-    }
-    if (!loopbackOnly) {
-        if (const auto tail = lan::tail_invite(code)) {
-            return dial_tailscale(tail->address,tail->pin,stop,match);
-        }
-    }
-    demand(lan::digits(code), "invalid invitation");
+    // Only a complete request code may select either route. Validate before
+    // reading a configured origin, opening sockets or reporting progress.
+    demand(valid_connect_code(code), "invalid request code");
 
     if (!loopbackOnly && internet) {
         wan_code::Origin origin;
@@ -385,18 +370,18 @@ Connection guest_unified(const std::wstring& code,std::stop_token stop,const Mat
     }
 
     // Explicit LAN mode (or loopback fixture).
-    return introduce(false,code,stop,{},match,loopbackOnly,false);
+    return introduce(false,code,stop,{},match,loopbackOnly);
 }
 
 } // namespace
 
 Connection introduce_unified(bool host, const std::wstring& code, std::stop_token stop,
                              const UnifiedReady& ready,const Match& match,const Progress& progress,
-                             bool loopbackOnly,bool internet,bool quickTunnel) {
+                             bool loopbackOnly,bool internet) {
     demand(static_cast<bool>(match),"comparison unavailable");
     if (host) {
-        demand(code.empty() && ready, "invalid host invitation");
-        return host_unified(stop,ready,match,progress,loopbackOnly,internet,quickTunnel);
+        demand(code.empty() && ready, "invalid host request");
+        return host_unified(stop,ready,match,progress,loopbackOnly,internet);
     }
     return guest_unified(code,stop,match,progress,loopbackOnly,internet);
 }

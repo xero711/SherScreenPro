@@ -25,16 +25,16 @@ function Reject([scriptblock]$Body,[string]$Pattern) {
 }
 function FixtureZip([string]$Name,[string]$Mode='normal') {
     $out=Join-Path $scratch $Name
-    $names=@('SherScreenPro.exe','datachannel.dll','libcrypto-3-x64.dll','libssl-3-x64.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','VIDEO-0.6.4.md','THIRD_PARTY_LICENSES.md')
+    $names=@('SherScreenPro.exe','datachannel.dll','libcrypto-3-x64.dll','libssl-3-x64.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','QUICKSTART.txt','THIRD_PARTY_NOTICES.txt')
     if ($Mode -eq 'reordered') { [array]::Reverse($names) }
-    if ($Mode -eq 'extra') { $names+='unreviewed.exe' }
+    if ($Mode -eq 'extra') { $names+='cloudflared.exe' }
     if ($Mode -eq 'missing') { $names=@($names | Where-Object { $_ -ne 'msvcp140.dll' }) }
     $z=[IO.Compression.ZipFile]::Open($out,[IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($name in $names) {
             $entry=$z.CreateEntry($name)
             $data=[Text.Encoding]::UTF8.GetBytes("Inert fixture $name")
-            if ($Mode -eq 'changed' -and $name -eq 'VIDEO-0.6.4.md') { $data=[byte[]]@(42) }
+            if ($Mode -eq 'changed' -and $name -eq 'QUICKSTART.txt') { $data=[byte[]]@(42) }
             $stream=$entry.Open()
             try { $stream.Write($data) } finally { $stream.Dispose() }
         }
@@ -60,7 +60,6 @@ $rejected=Join-Path $scratch 'rejected.txt'
 Reject { & $verify @common -Report $rejected -CompareZip $changed } 'payloads differ'
 Reject { & $verify @common -Report $rejected -CompareZip $missing } 'missing msvcp140'
 Reject { & $verify @common -Report $rejected -CompareZip $extra } 'Unexpected portable archive entry'
-Reject { & $verify @common -Report $rejected -CheckQuickTunnel } 'missing cloudflared'
 $common.ExpectedExeSha256='0'*64
 Reject { & $verify @common -Report $rejected } 'Packaged executable hash mismatch'
 $common.ExpectedZipSha256='0'*64

@@ -3,7 +3,6 @@
 #include <iphlpapi.h>
 #include "signaling/rendezvous.h"
 #include "signaling/lan.h"
-#include "signaling/wan_invite.h"
 #include "security/channel.h"
 #include <vector>
 #include <thread>
@@ -22,18 +21,14 @@ std::string ip_text(uint32_t ip){
     return buf;
 }
 struct Interface {
-    uint32_t ip{};unsigned prefix{};DWORD index{};bool tail{};
-    bool accepts(uint32_t remote)const{
-        if(!tail)return subnet(ip,remote,prefix);
-        DWORD route{};
-        return remote!=ip&&tail_ip(remote)&&GetBestInterface(htonl(remote),&route)==NO_ERROR&&index==route;
-    }
+    uint32_t ip{};unsigned prefix{};DWORD index{};
+    bool accepts(uint32_t remote)const{return subnet(ip,remote,prefix);}
     uint32_t broadcast()const{return ip==testIp?ip:ip|(~uint32_t{}>>(prefix));}
 };
-Interface choose(bool fixture,bool tail){
+Interface choose(bool fixture){
     if(fixture)return {testIp,8,0};
     wchar_t specified[64]{};
-    const auto n=tail?0:GetEnvironmentVariableW(L"SHER_BIND_ADDRESS",specified,64);
+    const auto n=GetEnvironmentVariableW(L"SHER_BIND_ADDRESS",specified,64);
     IN_ADDR requested{};
     if(n){
         demand(n<64&&InetPtonW(AF_INET,specified,&requested)==1,"invalid private adapter");
@@ -49,15 +44,12 @@ Interface choose(bool fixture,bool tail){
     Interface best;int score=-1;
     for(auto a=head();a;a=a->Next){
         if(a->OperStatus!=IfOperStatusUp||!a->IfIndex)continue;
-        if(tail){
-            if(!a->Description||_wcsicmp(a->Description,L"Tailscale Tunnel")!=0)continue;
-        }else if(a->IfType!=IF_TYPE_ETHERNET_CSMACD&&a->IfType!=IF_TYPE_IEEE80211)continue;
+        if(a->IfType!=IF_TYPE_ETHERNET_CSMACD&&a->IfType!=IF_TYPE_IEEE80211)continue;
         for(auto x=a->FirstUnicastAddress;x;x=x->Next){
             const auto* addr=reinterpret_cast<const sockaddr_in*>(x->Address.lpSockaddr);
             if(!addr||addr->sin_family!=AF_INET||x->Address.iSockaddrLength<int(sizeof(sockaddr_in))||
                x->DadState!=IpDadStatePreferred||(n&&addr->sin_addr.s_addr!=requested.s_addr))continue;
-            Interface item{ntohl(addr->sin_addr.s_addr),x->OnLinkPrefixLength,a->IfIndex,tail};
-            if(tail){if(tail_ip(item.ip)){best=item;score=1;}continue;}
+            Interface item{ntohl(addr->sin_addr.s_addr),x->OnLinkPrefixLength,a->IfIndex};
             if(item.prefix<8||item.prefix>30||!private_ip(item.ip)||!private_ip(item.broadcast()))continue;
             const auto base=item.ip&(~uint32_t{}<<(32-item.prefix));
             if(item.ip==base||item.ip==item.broadcast()||!private_ip(base))continue;
@@ -65,7 +57,7 @@ Interface choose(bool fixture,bool tail){
             if(rank>score){best=item;score=rank;}
         }
     }
-    demand(score>=0,tail?"Tailscale adapter unavailable":"no private LAN adapter");return best;
+    demand(score>=0,"no private LAN adapter");return best;
 }
 struct Endpoint {
     sockaddr_in addr{};
@@ -91,7 +83,7 @@ struct Socket {
     void bind_local(const Interface& adapter,bool receiver=false){
         demand(h!=INVALID_SOCKET&&nonblock(),"LAN socket initialization");
         option(SOL_SOCKET,SO_EXCLUSIVEADDRUSE,1);
-        option(IPPROTO_IP,IP_TTL,adapter.tail?64:1);
+        option(IPPROTO_IP,IP_TTL,1);
         // A directed broadcast needs wildcard receive on Windows. Lock ingress
         // to this exact NIC before binding; never bind wildcard for loopback tests.
         if(adapter.index){
@@ -101,7 +93,7 @@ struct Socket {
                 option(IPPROTO_IP,IP_ADD_IFLIST,adapter.index);
             }
         }
-        Endpoint target(receiver&&adapter.index&&!adapter.tail?INADDR_ANY:adapter.ip,receiver?discoveryPort:0);
+        Endpoint target(receiver&&adapter.index?INADDR_ANY:adapter.ip,receiver?discoveryPort:0);
         demand(!::bind(h,target.raw(),target.size()),"private LAN port unavailable");
     }
     uint16_t local_port()const{
@@ -132,17 +124,17 @@ struct Socket {
         throw std::runtime_error("connection expired");
     }
 };
-Result lookup(const Interface& device,const Query& query,std::stop_token stop,uint32_t targetIp){
+Result lookup(const Interface& device,const Query& query,std::stop_token stop){
     Socket udp(socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP));
     udp.bind_local(device);
-    if(!targetIp&&device.ip!=testIp)udp.option(SOL_SOCKET,SO_BROADCAST,1);
-    Endpoint target(targetIp?targetIp:device.broadcast(),discoveryPort);
+    if(device.ip!=testIp)udp.option(SOL_SOCKET,SO_BROADCAST,1);
+    Endpoint target(device.broadcast(),discoveryPort);
     const auto msg=probe(query);Result found;
     auto start=now(),next=start;
-    const auto end=start+std::chrono::milliseconds(targetIp?2500:searchMillis);
+    const auto end=start+std::chrono::milliseconds(searchMillis);
     unsigned sent{},seen{};
     while(now()<end&&!stop.stop_requested()){
-        if(now()>=next&&sent<(targetIp?12u:3u)){
+        if(now()>=next&&sent<3u){
             demand(udp.send(msg,target),"private LAN discovery failed");
             next=start+std::chrono::milliseconds(195*++sent);
         }
@@ -153,7 +145,7 @@ Result lookup(const Interface& device,const Query& query,std::stop_token stop,ui
         demand(++seen<=128,"LAN discovery overloaded");
         Endpoint from;Datagram replyMsg{};
         if(!udp.receive(replyMsg,from)||from.port()!=discoveryPort||!device.accepts(from.ip()))continue;
-        if(!targetIp||from.ip()==targetIp)found.observe(replyMsg,query,from.ip());
+        found.observe(replyMsg,query,from.ip());
         demand(!found.duplicate,"duplicate LAN locator");
     }
     demand(!stop.stop_requested()&&found.unique(),"locator not found");return found;
@@ -185,7 +177,7 @@ Connection verify_and_open(PairingChannel& tls,bool host,const Interface& device
     }
     // Only the authenticated TLS connection can supply the DTLS fingerprint and
     // exact LAN endpoint. Host approval is still required before any media/input.
-    demand(device.accepts(remote),"Tailscale or LAN route changed");
+    demand(device.accepts(remote),"LAN route changed");
     auto peer=std::make_unique<Peer>(here);
     auto send=[&](){
         auto sdp=peer->local(host,stop);
@@ -200,7 +192,6 @@ Connection verify_and_open(PairingChannel& tls,bool host,const Interface& device
     else{receive();send();demand(tls.read(5,now()+4s)=="BOUND","unbound route");}
     demand(peer->wait_ready(stop)&&device.accepts(remote)&&peer->direct(here,there),"ICE direct connection failed");
     peer->pin_lan(here,there);
-    if(device.tail)peer->mark_tailscale();
     return {std::move(peer),address};
 }
 Connection listen_lan(const Interface& device,const std::wstring& preferredPin,unsigned ttlMs,
@@ -214,14 +205,14 @@ Connection listen_lan(const Interface& device,const std::wstring& preferredPin,u
     const auto pin=digits(preferredPin)?preferredPin:locator();
     const auto cookie=ticket();
     const auto end=now()+std::chrono::milliseconds(ttlMs?ttlMs:120000u);
-    if(ready)ready(device.tail?wide(ip_text(device.ip))+L" "+pin:pin);
+    if(ready)ready(pin);
     Admission budget;
     unsigned attempts{},received{};
     while(!stop.stop_requested()&&now()<end&&attempts<5){
         WSAPOLLFD f[]={{udp.h,POLLRDNORM,0},{server.h,POLLRDNORM,0}};
-        const int rc=WSAPoll(f,2,40);demand(rc>=0,"LAN invitation stopped");
+        const int rc=WSAPoll(f,2,40);demand(rc>=0,"LAN request stopped");
         if(!rc)continue;
-        demand(++received<=512,"LAN invitation busy");
+        demand(++received<=512,"LAN request busy");
         if(f[0].revents&POLLRDNORM){
             Endpoint from;Datagram msg{};Query q;
             if(udp.receive(msg,from)&&device.accepts(from.ip())&&parse(msg,q)&&
@@ -254,11 +245,10 @@ Connection listen_lan(const Interface& device,const std::wstring& preferredPin,u
         return verify_and_open(*tls,true,device,remote.ip(),stop,match);
     }
     if(stop.stop_requested())throw std::runtime_error("cancelled");
-    throw std::runtime_error(attempts>=5?"pairing attempts exhausted":"invitation expired");
+    throw std::runtime_error(attempts>=5?"pairing attempts exhausted":"request code expired");
 }
-Connection dial_lan(const Interface& device,const std::wstring& pin,std::stop_token stop,const Match& match,uint32_t target){
-    demand(!target||device.accepts(target),"invalid Tailscale destination");
-    Query q{pin,ticket()};const auto result=lookup(device,q,stop,target);
+Connection dial_lan(const Interface& device,const std::wstring& pin,std::stop_token stop,const Match& match){
+    Query q{pin,ticket()};const auto result=lookup(device,q,stop);
     Socket client(socket(AF_INET,SOCK_STREAM,IPPROTO_TCP));client.bind_local(device);
     client.connect_to(Endpoint(result.address,result.port),stop);
     const auto until=now()+5s;
@@ -268,27 +258,19 @@ Connection dial_lan(const Interface& device,const std::wstring& pin,std::stop_to
     return verify_and_open(tls,false,device,result.address,stop,match);
 }
 }
-bool valid_invitation(std::wstring_view code){return lan::digits(code);}
-bool valid_connect_code(std::wstring_view code){
-    return lan::digits(code)||lan::tail_invite(code).has_value()||wan::invitation(code).has_value();
-}
+bool valid_connect_code(std::wstring_view code) noexcept{return lan::digits(code);}
 Connection introduce(bool host,const std::wstring& code,std::stop_token stop,const Ready& ready,
-                     const Match& match,bool loopback,bool tail){
-    demand(match&&(host?(code.empty()&&ready):lan::digits(code)),"invalid invitation");
-    const auto device=choose(loopback,tail);
+                     const Match& match,bool loopback){
+    demand(match&&(host?(code.empty()&&ready):lan::digits(code)),"invalid request code");
+    const auto device=choose(loopback);
     return host?listen_lan(device,{},120000u,stop,ready,match,{}):
-        dial_lan(device,code,stop,match,0);
+        dial_lan(device,code,stop,match);
 }
 Connection introduce_lan_claimed(const std::wstring& preferredPin,unsigned ttlMs,
                                  std::stop_token stop,const Ready& ready,
                                  const Claim& claim,const Match& match,bool loopback){
-    demand(lan::digits(preferredPin),"invalid invitation");
-    const auto device=choose(loopback,false);
+    demand(lan::digits(preferredPin),"invalid request code");
+    const auto device=choose(loopback);
     return listen_lan(device,preferredPin,ttlMs,stop,ready,match,claim);
-}
-Connection dial_tailscale(uint32_t targetIp,const std::wstring& pin,std::stop_token stop,const Match& match){
-    demand(lan::tail_ip(targetIp)&&lan::digits(pin),"invalid invitation");
-    const auto device=choose(false,true);
-    return dial_lan(device,pin,stop,match,targetIp);
 }
 }

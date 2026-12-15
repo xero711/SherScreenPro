@@ -41,7 +41,8 @@ void expect(Peer& peer,bool host,Stage stage,const Proof& proof,std::stop_token 
 }
 }
 Proof::Proof(Route mode,std::string_view locator,std::string_view offer,std::string_view answer) {
-    demand(!locator.empty()&&locator.size()<=144&&!offer.empty()&&offer.size()<=35000&&
+    demand((mode==Route::Broker||mode==Route::CustomBroker)&&locator.size()==4&&
+           locator.find_first_not_of("0123456789")==locator.npos&&!offer.empty()&&offer.size()<=35000&&
            !answer.empty()&&answer.size()<=35000,"comparison transcript invalid");
     std::string transcript="SherScreenPro/0.6.3/Rendezvous/";
     transcript.push_back(static_cast<char>(mode));
@@ -59,18 +60,13 @@ Proof::Proof(Route mode,std::string_view locator,std::string_view offer,std::str
         const auto b=hash[i];shown+=hex[b>>4];shown+=hex[b&15];
     }
 }
-bool host_selected(Peer& peer,const Proof& proof) {
-    return peer.ready()&&peer.valid_active_route()&&read(peer,true,Stage::Choose,proof);
-}
-void confirm(Peer& peer,bool host,const Proof& proof,std::stop_token stop,const Match& match,
-             bool selectionReceived) {
+void confirm(Peer& peer,bool host,const Proof& proof,std::stop_token stop,const Match& match) {
     demand(match&&peer.ready()&&peer.valid_active_route()&&!stop.stop_requested(),"comparison invalid route");
     if(host){
-        demand(!selectionReceived,"comparison role invalid");
         send(peer,true,Stage::Choose,proof);
         expect(peer,false,Stage::Received,proof,stop);
     }else{
-        if(!selectionReceived)expect(peer,true,Stage::Choose,proof,stop);
+        expect(peer,true,Stage::Choose,proof,stop);
         send(peer,false,Stage::Received,proof);
     }
     const auto route=peer.route();
