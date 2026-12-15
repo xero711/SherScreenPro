@@ -1,0 +1,33 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "vs2022-x64",
+      "displayName": "Visual Studio 2022 (x64, v143)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "toolset": "v143",
+      "binaryDir": "${sourceDir}/build/vs2022",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs2022-Debug",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Debug",
+      "targets": [ "SherScreenPro" ],
+      "jobs": 4
+    },
+    {
+      "name": "vs2022-Release",
+      "configurePreset": "vs2022-x64",
+      "configuration": "Release",
+      "targets": [ "SherScreenPro" ],
+      "jobs": 4
+    }
+  ]
+}

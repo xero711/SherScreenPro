@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Portable frontend. CMakeLists.txt owns actual compile, link and deployment settings. -->
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{1CE35D04-AC56-4509-9684-0DB5F2F05962}</ProjectGuid>
+    <Keyword>MakeFileProj</Keyword>
+    <RootNamespace>SherScreenPro</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <SherCMake>$(VSInstallDir)Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe</SherCMake>
+    <SherCMake Condition="!Exists('$(SherCMake)')">cmake.exe</SherCMake>
+    <SherBuildDir>$(ProjectDir)build\vs2022\</SherBuildDir>
+    <OutDir>$(SherBuildDir)$(Configuration)\</OutDir>
+    <IntDir>$(SherBuildDir)frontend\$(Configuration)\</IntDir>
+    <NMakeOutput>$(OutDir)SherScreenPro.exe</NMakeOutput>
+    <LocalDebuggerCommand>$(NMakeOutput)</LocalDebuggerCommand>
+    <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+    <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
+    <NMakeBuildCommandLine>cd /d "$(ProjectDir)." &amp;&amp; "$(SherCMake)" --preset vs2022-x64 &amp;&amp; "$(SherCMake)" --build --preset vs2022-$(Configuration)</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>$(NMakeBuildCommandLine) --clean-first</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>if exist "$(SherBuildDir)SherScreenPro.sln" "$(SherCMake)" --build "$(SherBuildDir)." --config $(Configuration) --target clean</NMakeCleanCommandLine>
+    <!-- Editor hints only; never copy private endpoint settings into this project. -->
+    <SherMode Condition="'$(Configuration)'=='Debug'">_DEBUG</SherMode>
+    <SherMode Condition="'$(Configuration)'=='Release'">NDEBUG</SherMode>
+    <NMakePreprocessorDefinitions>$(SherMode);UNICODE;_UNICODE;NOMINMAX;WIN32_LEAN_AND_MEAN;WINVER=0x0A00;_WIN32_WINNT=0x0A00;SHER_BROKER_ORIGIN=&quot;&quot;;SHER_BROKER_UNTIL=0ULL;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir).;$(ProjectDir)third_party\rtc-lts\include;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <AdditionalOptions>/std:c++20 /utf-8 /Zc:__cplusplus /permissive- $(AdditionalOptions)</AdditionalOptions>
+  </PropertyGroup>
+  <Target Name="RequireSherSdk" BeforeTargets="Build;Rebuild">
+    <Error Condition="!Exists('$(ProjectDir)third_party\rtc-lts\bin\datachannel.dll') Or !Exists('$(ProjectDir)third_party\rtc-lts\include\rtc\rtc.h') Or !Exists('$(ProjectDir)third_party\rtc-lts\lib\datachannel.lib')"
+           Code="SHER1001" Text="RTC SDK missing. Restore and verify the dependencies first; see docs\VISUAL_STUDIO.md. No downloads are performed by this project." />
+  </Target>
+  <ItemGroup>
+    <None Include="CMakeLists.txt" />
+    <None Include="CMakePresets.json" />
+    <None Include="README.md" />
+    <None Include="docs\VISUAL_STUDIO.md" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\annotation\drafts.h" />
+    <ClInclude Include="src\annotation\flow.h" />
+    <ClCompile Include="src\annotation\model.cpp" />
+    <ClInclude Include="src\annotation\model.h" />
+    <ClCompile Include="src\app\acceptance.cpp" />
+    <ClInclude Include="src\app\acceptance.h" />
+    <ClInclude Include="src\app\api.h" />
+    <ClInclude Include="src\app\display_lease.h" />
+    <ClCompile Include="src\app\engine.cpp" />
+    <ClInclude Include="src\app\input_lease.h" />
+    <ClInclude Include="src\app\internal.h" />
+    <ClInclude Include="src\app\latency.h" />
+    <ClCompile Include="src\app\main.cpp" />
+    <ClCompile Include="src\app\pipeline.cpp" />
+    <ClInclude Include="src\app\pipeline.h" />
+    <ClInclude Include="src\app\priority.h" />
+    <ResourceCompile Include="src\app\resource.rc" />
+    <ClCompile Include="src\app\session.cpp" />
+    <Manifest Include="src\app\SherScreenPro.manifest" />
+    <ClInclude Include="src\app\video_policy.h" />
+    <ClInclude Include="src\app\video_recovery.h" />
+    <ClCompile Include="src\capture\device.cpp" />
+    <ClInclude Include="src\capture\device.h" />
+    <ClInclude Include="src\core\common.h" />
+    <ClInclude Include="src\core\priority.h" />
+    <ClInclude Include="src\decoder\annexb.h" />
+    <ClCompile Include="src\decoder\decoder.cpp" />
+    <ClInclude Include="src\decoder\limit.h" />
+    <ClCompile Include="src\diagnostics\gpu.cpp" />
+    <ClInclude Include="src\diagnostics\gpu.h" />
+    <ClInclude Include="src\diagnostics\metrics.h" />
+    <ClCompile Include="src\encoder\codec.cpp" />
+    <ClInclude Include="src\encoder\codec.h" />
+    <ClInclude Include="src\encoder\mf_util.h" />
+    <ClCompile Include="src\encoder\nvenc.cpp" />
+    <ClInclude Include="src\encoder\nvenc.h" />
+    <ClInclude Include="src\input\activity.h" />
+    <ClCompile Include="src\input\guard.cpp" />
+    <ClInclude Include="src\input\guard.h" />
+    <ClInclude Include="src\input\policy.h" />
+    <ClInclude Include="src\input\targets.h" />
+    <ClInclude Include="src\network\peer_batch.h" />
+    <ClCompile Include="src\network\peer.cpp" />
+    <ClInclude Include="src\network\peer.h" />
+    <ClCompile Include="src\network\relay.cpp" />
+    <ClInclude Include="src\network\relay.h" />
+    <ClCompile Include="src\overlay\layer.cpp" />
+    <ClInclude Include="src\overlay\layer.h" />
+    <ClCompile Include="src\protocol\wire.cpp" />
+    <ClInclude Include="src\protocol\wire.h" />
+    <ClInclude Include="src\renderer\surface.h" />
+    <ClCompile Include="src\security\channel.cpp" />
+    <ClInclude Include="src\security\channel.h" />
+    <ClCompile Include="src\security\jwe.cpp" />
+    <ClInclude Include="src\security\jwe.h" />
+    <ClInclude Include="src\security\random.h" />
+    <ClCompile Include="src\signaling\broker.cpp" />
+    <ClInclude Include="src\signaling\broker.h" />
+    <ClInclude Include="src\signaling\lan.h" />
+    <ClCompile Include="src\signaling\pairing.cpp" />
+    <ClInclude Include="src\signaling\pairing.h" />
+    <ClInclude Include="src\signaling\poll_http.h" />
+    <ClInclude Include="src\signaling\poll_retry.h" />
+    <ClCompile Include="src\signaling\quick_http.cpp" />
+    <ClInclude Include="src\signaling\quick_http.h" />
+    <ClCompile Include="src\signaling\quick_pair.cpp" />
+    <ClInclude Include="src\signaling\quick_pair.h" />
+    <ClCompile Include="src\signaling\rendezvous.cpp" />
+    <ClInclude Include="src\signaling\rendezvous.h" />
+    <ClCompile Include="src\signaling\wan_code.cpp" />
+    <ClInclude Include="src\signaling\wan_code.h" />
+    <ClInclude Include="src\signaling\wan_invite.h" />
+    <ClInclude Include="src\signaling\wan_sdp.h" />
+    <ClCompile Include="src\signaling\wan.cpp" />
+    <ClCompile Include="src\ui\actions.cpp" />
+    <Image Include="src\ui\app.ico" />
+    <ResourceCompile Include="src\ui\app.rc" />
+    <ClCompile Include="src\ui\input.cpp" />
+    <ClCompile Include="src\ui\menu.cpp" />
+    <ClInclude Include="src\ui\menu.h" />
+    <ClCompile Include="src\ui\paint.cpp" />
+    <ClInclude Include="src\ui\paint.h" />
+    <ClCompile Include="src\ui\shell.cpp" />
+    <ClInclude Include="src\ui\shell.h" />
+    <ClInclude Include="src\ui\ui.h" />
+    <ClInclude Include="src\ui\viewer_input.h" />
+    <ClCompile Include="src\ui\views.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

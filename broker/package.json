@@ -1,0 +1,11 @@
+{
+  "name": "sherscreenpro-rendezvous",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs",
+    "fixture": "node --disable-warning=ExperimentalWarning test/local.mjs --port 0"
+  }
+}

@@ -1,0 +1,2 @@
+// Relative to the src/ include path. Manifest and version resources are provided by the app.
+101 ICON DISCARDABLE "ui/app.ico"

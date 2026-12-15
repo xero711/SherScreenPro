@@ -1,0 +1,76 @@
+# Third-party software and notices
+
+SherScreenPro uses dynamically linked, locally built **libdatachannel v0.25.0**
+(Mozilla Public License 2.0), with no changes to the upstream covered sources.
+To obtain the corresponding source including libjuice (MPL 2.0), use
+https://github.com/paullouisageneau/libdatachannel/tree/af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+and its exact submodules. The following reconstructs the source:
+
+~~~sh
+git clone https://github.com/paullouisageneau/libdatachannel.git
+cd libdatachannel
+git checkout --detach af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+git submodule update --init --recursive
+~~~
+
+Build recipe: installer/Build-RtcLts.ps1. Pinned revisions and digest:
+third_party/rtc-lts/PROVENANCE.txt. This application does **not** ship the
+upstream prebuilt DLL with its older OpenSSL. The two runtime OpenSSL 3.5.10
+DLLs are from conda-forge:
+https://conda.anaconda.org/conda-forge/win-64/openssl-3.5.10-hcddeb53_0.conda .
+Source: https://github.com/openssl/openssl/tree/openssl-3.5.10 .
+
+The corresponding notices are included separately in the package.
+In a source checkout, see third_party/rtc-lts/licenses/:
+
+- libdatachannel.txt, libjuice.txt: Mozilla Public License 2.0
+- libsrtp.txt: Cisco BSD 3-Clause
+- usrsctp.txt: BSD 3-Clause
+- plog.txt, nlohmann-json.txt: MIT
+- OpenSSL.txt: Apache License 2.0
+
+App-local Microsoft Visual C++ Redistributable DLLs are governed by the
+Microsoft Visual Studio license applicable to the builder. Distribute only
+authorized redistributables, not arbitrary SDK binaries. Media Foundation,
+Direct3D, WGC, CNG, Windows Runtime and other Windows components are accessed
+from the OS. Use of OS codecs does not grant a separate worldwide H.264
+patent license. Check commercial distribution obligations and applicable
+Inno Setup terms before publishing. 
+
+## cloudflared 2026.12.0
+The unmodified Cloudflare cloudflared Windows helper is distributed under Apache-2.0. See CLOUDFLARED-LICENSE.txt and PROVENANCE-CLOUDFLARED.txt.
+
+## NVIDIA video encoder API header
+
+SherScreenPro compiles against nvEncodeAPI.h from
+https://github.com/FFmpeg/nv-codec-headers/blob/956b49b0d3a19465e8eb997b7e39c548ad9dd4b2/include/ffnvcodec/nvEncodeAPI.h
+(API 12.0). Only this header is included in the app source. There is no bundled NVIDIA driver, vendor DLL, or CUDA toolkit. The existing display driver provides the optional system runtime.
+
+~~~text
+/*
+ * This copyright notice applies to this header file only:
+ *
+ * Copyright (c) 2010-2022 NVIDIA Corporation
+ *
+ * Permission is hereby granted, free of charge, to any person
+ * obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the software, and to permit persons to whom the
+ * software is furnished to do so, subject to the following
+ * conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+ * OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+ * HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
+~~~
